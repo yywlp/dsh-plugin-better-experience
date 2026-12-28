@@ -1,8 +1,11 @@
 {
   "name": "dsh-plugin-better-experience",
-  "version": "3.3.2",
-  "description": "Better Experience (更好的体验) for DeepSeek Harness: chime, sidebar completed-conversation pinning and project-row tint, and Windows taskbar badge for finished / failed / waiting conversations; per-feature switches; Ctrl+Click opens local file and folder links in Explorer; /btw side questions and temporary chat; per-session prompt editor beside the composer.",
+  "version": "3.4.0",
+  "description": "Better Experience (更好的体验) for DeepSeek Harness: chime, sidebar completed-conversation pinning and project-row tint, a Codex-style reasoning-effort slider inside the model menu, and Windows taskbar badge for finished / failed / waiting conversations; per-feature switches; Ctrl+Click opens local file and folder links in Explorer; /btw side questions and temporary chat; per-session prompt editor beside the composer.",
   "type": "module",
+  "engines": {
+    "dsh": "^0.4.0-rc.1"
+  },
   "license": "MIT",
   "author": "yywlp",
   "repository": {
@@ -33,7 +36,10 @@
     "temporary-chat",
     "session-prompt",
     "prompt-editor",
-    "system-prompt"
+    "system-prompt",
+    "reasoning-effort",
+    "effort-slider",
+    "model-menu"
   ],
   "exports": {
     ".": "./index.js",
@@ -75,7 +81,8 @@
         "@deepseek-ai/dsh-client-ui-session-status",
         "@deepseek-ai/dsh-client-ui-workspace",
         "@deepseek-ai/dsh-client-runtime",
-        "@deepseek-ai/dsh-client-ui-layout"
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-model-selection"
       ]
     }
   },

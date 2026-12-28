@@ -3,7 +3,7 @@ window.__ModuleLoader__.load({
 	id: "dsh-plugin-better-experience",
 	chunk: "client.controllers.js",
 	factory: () => {
-		function createControllerFactory({ createStore, emptyTemp, changedTemp, controllers, focusTemp, surfaceTemp, reserveSurface, removeTemp, prefs, catalog, geometryKey, savedGeometry, getWindowPinned = () => prefs.state.tempWindowPinned ?? false, modelValue, parseModel, resolveModelMode, completeContext, searchContext, ctxRef, rpc, msg, POLL_MS, getSidebar, getComposerBridge, getOriginSnapshot, isUnloading, captureSidebarTab, retireSidebarTab, hideSoleSidebarTab }) {
+		function createControllerFactory({ createStore, emptyTemp, changedTemp, controllers, focusTemp, surfaceTemp, reserveSurface, removeTemp, prefs, catalog, geometryKey, savedGeometry, getWindowPinned = () => prefs.state.tempWindowPinned ?? false, modelValue, parseModel, resolveModelMode, completeContext, prepareAllContext, searchContext, ctxRef, rpc, msg, POLL_MS, getSidebar, getComposerBridge, getOriginSnapshot, isUnloading, captureSidebarTab, retireSidebarTab, hideSoleSidebarTab }) {
 			function createTempController(id) {
 				const temp = createStore(emptyTemp(), changedTemp);
 				let generation = 0, openingAttempt = null, closingTemp = null;
@@ -32,19 +32,64 @@ window.__ModuleLoader__.load({
 				}
 				function showSidebar() {
 					const sidebar = getSidebar(), controller = controllers.get(id);
-					if (!sidebar || !temp.state.originId || sidebar.mounted?.getSnapshot() !== temp.state.originId) {
+					const sourceId = temp.state.originId;
+					const mountedId = sidebar?.mounted?.getSnapshot();
+					const canOpenIn = typeof sidebar?.openTabIn === "function";
+					if (!sidebar || !sourceId || (mountedId !== sourceId && !canOpenIn)) {
 						temp.patch({ insertionError: "请先返回来源会话，才能打开侧栏" }); return;
+					}
+					const bound = controller?.sidebarTab;
+					if (temp.state.presentation === "sidebar" && bound?.right === sidebar && bound.sourceId === sourceId) {
+						reserveSurface(controller, "sidebar");
+						// focus() acts on the mounted Session; a tab id minted by another
+						// Session can collide, so only focus when the source is on screen.
+						if (mountedId === sourceId) { try { sidebar.focus?.(bound.tabId); } catch { /* optional focus follows the next commit */ } }
+						focusTemp(id); return;
 					}
 					const before = temp.state.presentation;
 					try {
-						temp.patch({ presentation: "sidebar", insertionError: "", insertionNotice: "" });
-						reserveSurface(controller, "sidebar"); sidebar.openTab("btw-temp");
-						let record = captureSidebarTab(controller);
-						if (!record) {
-							const tabs = sidebar.openTabs?.getSnapshot?.();
-							const matches = Array.isArray(tabs) ? tabs.filter(tab => tab.sessionId === temp.state.originId && tab.kind === "btw-temp") : [];
-							if (matches.length === 1) record = controller.sidebarTab = { right: sidebar, sourceId: temp.state.originId, tabId: matches[0].tabId };
+						// Tab ids are minted per Session (tab1, tab2, ...): every id set here
+						// must be scoped to the source Session or a sibling Session's tab
+						// can shadow the one we just opened.
+						const existing = new Set((sidebar.openTabs?.getSnapshot?.() || []).filter(tab => tab.sessionId === sourceId).map(tab => tab.tabId).filter(tabId => typeof tabId === "string"));
+						if (mountedId === sourceId) {
+							const active = sidebar.active?.();
+							if (typeof active?.id === "string") existing.add(active.id);
 						}
+						let record;
+						temp.patch({ presentation: "sidebar", insertionError: "", insertionNotice: "" });
+						reserveSurface(controller, "sidebar");
+						controller.sidebarOpening = sidebar;
+						try {
+							// The registered tab type has `multiple: true`, so the native
+							// openTab path allocates a fresh content address for every
+							// controller. Keep this path for rc.1's sidebar navigation
+							// transaction, where openContent does not mount btw pages.
+							if (mountedId === sourceId) sidebar.openTab("btw-temp");
+							else if (!controller.sidebarOpenRequested) {
+								controller.sidebarOpenRequested = true;
+								sidebar.openTabIn(sourceId, "btw-temp");
+							}
+							record = captureSidebarTab(controller, existing);
+							if (!record) {
+								const tabs = sidebar.openTabs?.getSnapshot?.();
+								const matches = Array.isArray(tabs) ? tabs.filter(tab => tab.sessionId === sourceId && tab.kind === "btw-temp" && !existing.has(tab.tabId) && ![...controllers.values()].some(c => c !== controller && c.sidebarTab?.right === sidebar && c.sidebarTab.sourceId === sourceId && c.sidebarTab.tabId === tab.tabId)) : [];
+								if (matches.length === 1) record = controller.sidebarTab = { right: sidebar, sourceId, tabId: matches[0].tabId };
+							}
+							if (!record) {
+								// openTabIn commits through the adopted host store. Its
+								// inventory can publish one turn after the action. Keep the
+								// controller pending and let openTabs.subscribe retry capture.
+								if (mountedId !== sourceId) return;
+								throw new Error("侧栏会话尚未挂载");
+							}
+							controller.sidebarOpenRequested = false;
+							if (mountedId !== sourceId) {
+								try { controller.sidebarRetainRelease?.(); } catch { /* surface retention is best-effort */ }
+								controller.sidebarRetainRelease = null;
+							}
+						} finally { if (controller.sidebarOpening === sidebar) controller.sidebarOpening = null; }
+						if (record) changedTemp();
 						// One bounded post-commit correction for the host's initial default
 						// page. Any subsequent user gesture or presentation change wins.
 						if (record && typeof sidebar.focus === "function") {
@@ -124,20 +169,22 @@ window.__ModuleLoader__.load({
 					const requestGeneration = generation;
 					const attempt = openingAttempt = { connection, sessionId: null, sent: false, abort: s.contextMode === "all" ? new AbortController() : null };
 					temp.patch({ phase: "opening", insertionError: "", insertionNotice: "" });
+					const modelFields = { modelMode: resolveModelMode(choice, s.originId), ...(choice.model ? { model: choice.model } : {}), ...(s.reasoningEffort ? { reasoningEffort: s.reasoningEffort } : {}) };
 					const open = (context) => {
 						if (generation !== requestGeneration) throw new Error("临时聊天已取消");
 						attempt.sent = true;
-						return rpc("open", { cwd: s.cwd, contextMode: s.contextMode, ...context, modelMode: resolveModelMode(choice, s.originId), ...(choice.model ? { model: choice.model } : {}), ...(s.reasoningEffort ? { reasoningEffort: s.reasoningEffort } : {}), ...(s.originId ? { parentSessionId: s.originId } : {}) }, connection);
+						return rpc("open", { cwd: s.cwd, contextMode: s.contextMode, ...context, ...modelFields, ...(s.originId ? { parentSessionId: s.originId } : {}) }, connection);
 					};
-					attempt.opened = (s.contextMode === "all" ? completeContext(s.originId, attempt.abort.signal).then(open) : open(s.contextMode === "on-demand" ? { contextSource: "events" } : { transcript: s.contextMode === "none" ? "" : s.transcript })).then((r) => {
+					const onStatus = (insertionNotice) => { if (generation === requestGeneration) temp.patch({ insertionNotice }); };
+					attempt.opened = (s.contextMode === "all" ? prepareAllContext(s.originId, text, modelFields, attempt.abort.signal, onStatus).then(open) : open(s.contextMode === "on-demand" ? { contextSource: "events" } : { transcript: s.contextMode === "none" ? "" : s.transcript })).then((r) => {
 						attempt.sessionId = r.sessionId;
 						return r;
 					});
 					attempt.opened.then((r) => {
 						if (generation !== requestGeneration) return;
-						temp.patch({ phase: "active", sessionId: r.sessionId, cwd: r.cwd, busy: false, draft: temp.state.draft.trim() === text ? "" : temp.state.draft });
+						temp.patch({ phase: "active", sessionId: r.sessionId, cwd: r.cwd, busy: false, insertionNotice: "", draft: temp.state.draft.trim() === text ? "" : temp.state.draft });
 						sendTemp(text, Array.isArray(images) ? images : []);
-					}).catch((e) => { if (generation === requestGeneration) temp.patch({ phase: "configuring", insertionError: msg(e) }); });
+					}).catch((e) => { if (generation === requestGeneration) temp.patch({ phase: "configuring", insertionError: msg(e), insertionNotice: "" }); });
 				}
 
 				function appendAgentText(delta, reasoning, live, hasLive, retries) {
@@ -302,6 +349,10 @@ window.__ModuleLoader__.load({
 					if (!["active", "error", "configuring", "opening"].includes(phase)) return Promise.resolve(phase === "idle");
 					controllers.get(id)?.cancelPresentation?.();
 					controllers.get(id)?.stopFullscreenWatch?.();
+					controllers.get(id)?.sidebarRetainAbort?.abort?.();
+					try { controllers.get(id)?.sidebarRetainRelease?.(); } catch { /* surface retention is best-effort */ }
+					controllers.get(id).sidebarRetainRelease = null;
+					controllers.get(id).sidebarOpenRequested = false;
 					const attempt = openingAttempt, closeGeneration = ++generation;
 					stopTempTurn();
 					attempt?.abort?.abort();

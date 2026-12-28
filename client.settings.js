@@ -31,21 +31,24 @@ window.__ModuleLoader__.load({
 		.dsh-btw-set-text{flex:1 1 240px;min-width:0;display:flex;flex-direction:column;gap:2px;}
 		.dsh-btw-set-label{font-size:14px;font-weight:600;line-height:20px;color:var(--dsw-alias-label-primary,#0f1115);}
 		.dsh-btw-set-ctrl{flex:none;max-width:100%;min-width:0;display:flex;align-items:center;justify-content:flex-end;}
-		/* Styled-switch fallback: one real checkbox paints track + knob; the
-		   checked/knob/focus/disabled states all stay on the native input. */
-		.dsh-btw-set-toggle{appearance:none;-webkit-appearance:none;flex:none;display:inline-block;box-sizing:border-box;width:34px;height:20px;margin:0;border:0;border-radius:999px;background:var(--dsw-alias-interactive-bg-hover-solid,rgba(0,0,0,.16));position:relative;cursor:pointer;transition:background .16s;}
-		.dsh-btw-set-toggle::after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:999px;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.25);transition:transform .16s;}
-		.dsh-btw-set-toggle:checked{background:var(--dsw-alias-brand-text,var(--dsw-alias-brand-primary,#3964fe));}
-		.dsh-btw-set-toggle:checked::after{transform:translateX(14px);}
-		.dsh-btw-set-toggle:focus-visible{outline:2px solid var(--dsw-alias-brand-text,#3964fe);outline-offset:2px;}
-		.dsh-btw-set-toggle:disabled{opacity:.45;cursor:default;}
+		/* A native checkbox stays as the accessible control, transparent over a
+		   real track + thumb so checked changes animate smoothly in Chromium. */
+		.dsh-btw-set-switch{position: relative; display: inline-flex; align-items: center; flex: none; width: 36px; height: 20px;}
+		.dsh-btw-set-toggle{appearance: none; -webkit-appearance: none; position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; border: 0; padding: 0; opacity: 0; cursor: pointer; z-index: 1;}
+		.dsh-btw-set-toggle:disabled{cursor: default;}
+		.dsh-btw-set-toggleTrack{box-sizing: border-box; display: flex; align-items: center; width: 36px; height: 20px; padding: 2px; border-radius: 999px; corner-shape: round; background: var(--dsw-alias-border-l3, rgba(128, 128, 128, .38)); transition: background-color 180ms ease, opacity 160ms ease;}
+		.dsh-btw-set-toggleThumb{display: block; width: 16px; height: 16px; border-radius: 50%; corner-shape: round; background: var(--dsw-alias-switch-thumb, #fff); box-shadow: 0 1px 2px rgba(0, 0, 0, .24); transform: translateX(0); will-change: transform; transition: transform 180ms cubic-bezier(.22, 1, .36, 1), background-color 180ms ease;}
+		.dsh-btw-set-toggle:checked + .dsh-btw-set-toggleTrack{background: var(--dsw-alias-brand-primary, #3964fe);}
+		.dsh-btw-set-toggle:checked + .dsh-btw-set-toggleTrack .dsh-btw-set-toggleThumb{background: var(--dsw-alias-label-primary-foreground, #fff); transform: translateX(16px);}
+		.dsh-btw-set-toggle:focus-visible + .dsh-btw-set-toggleTrack{outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary, #3964fe)); outline-offset: 2px;}
+		.dsh-btw-set-toggle:disabled + .dsh-btw-set-toggleTrack{opacity: .45;}
 		.dsh-btw-set-status{margin:6px 16px 0;font-size:13px;line-height:20px;color:var(--dsw-alias-label-secondary,#57585a);}
 		.dsh-btw-set-error{color:var(--dsw-alias-state-error-primary,#e5484d);}
 		/* Narrow containers (bundle modal sidebar, split pane) stack the
 		   control under its label; flex-wrap already covers hosts without
 		   container-query support. */
 		@container (max-width:520px){.dsh-btw-set-row:not(.dsh-btw-set-rowToggle,.dsh-btw-set-position)>.dsh-btw-set-ctrl{flex-basis:100%;justify-content:flex-start;}}
-		@media (prefers-reduced-motion:reduce){.dsh-btw-set-toggle,.dsh-btw-set-toggle::after{transition:none;}}
+		@media (prefers-reduced-motion:reduce){.dsh-btw-set-toggleTrack, .dsh-btw-set-toggleThumb{transition: none;}}
 		`;
 
 		/**
@@ -75,9 +78,12 @@ window.__ModuleLoader__.load({
 			const switchRow = ({ key, text, label = text, checked, disabled, controls }) => h("label", { className: "dsh-btw-set-row dsh-btw-set-rowToggle" },
 				rowText(text),
 				h("span", { className: "dsh-btw-set-ctrl" },
-					h("input", { type: "checkbox", role: "switch", className: "dsh-btw-set-toggle", "aria-label": label,
-						checked: !!checked, disabled, "aria-controls": controls,
-						onChange: (e) => { if (!disabled) saveSetting(key, e.target.checked); } })));
+					h("span", { className: "dsh-btw-set-switch" },
+						h("input", { type: "checkbox", role: "switch", className: "dsh-btw-set-toggle", "aria-label": label,
+							checked: !!checked, disabled, "aria-controls": controls,
+							onChange: (e) => { if (!disabled) saveSetting(key, e.target.checked); } }),
+						h("span", { className: "dsh-btw-set-toggleTrack", "aria-hidden": "true" },
+							h("span", { className: "dsh-btw-set-toggleThumb" })))));
 
 			const entryRow = ({ key, positionKey, text, p, disabled, id }) => {
 				const position = { id: id && id + "-choice", label: text + "的打开位置", value: p[positionKey], disabled,
@@ -110,6 +116,7 @@ window.__ModuleLoader__.load({
 						switchRow({ key: "enableBadge", text: "任务栏徽标", checked: p.enableBadge, disabled }),
 						switchRow({ key: "enableCtrlExplorer", text: "Ctrl+点击打开资源管理器", checked: p.enableCtrlExplorer, disabled }),
 						switchRow({ key: "enableSessionPrompt", text: "会话提示词", checked: p.enableSessionPrompt, disabled }),
+						switchRow({ key: "enableEffortSlider", text: "思考档位滑块", checked: p.enableEffortSlider, disabled }),
 					),
 					group("默认",
 						switchRow({ key: "showGlobalTempEntry", text: "临时聊天", checked: p.showGlobalTempEntry, disabled }),

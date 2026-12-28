@@ -154,6 +154,8 @@ window.__ModuleLoader__.load({
 		/* Native Menu portals escape card clipping; its default z-index is below our veil. */
 		.dsh-btw-picker-menu[data-menu-material]{z-index:9010;max-width:min(360px,calc(100vw - 24px),var(--dsh-anchored-max-width,100vw));font-family:var(--dsw-font-family,inherit);}
 		.dsh-btw-picker-menu [role=menuitem]{scroll-margin-block:4px;}
+		.dsh-btw-model-menu:has(.dsh-be-effort-menu){width:min(284px,calc(100vw - 24px));}
+		.dsh-btw-model-menu [role=menuitem]:has(.dsh-be-effort-menu){padding:0;background:transparent;}
 		.dsh-btw-picker-label{white-space:normal;overflow-wrap:anywhere;}
 		.dsh-btw-sr{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap;}
 		.dsh-btw-tools{display:flex;align-items:center;justify-content:flex-end;gap:6px;flex-wrap:wrap;}
@@ -253,6 +255,9 @@ window.__ModuleLoader__.load({
 		function createViews({ React, geometry, messageView, modelKey, modelValue, parseModel, catalog, loadModels, loadModelOptions, speech, minimizeTemp, getSidebar, getLayout, getComposerBridge, controllers, tempRegistry, focusTemp, updateGeometry, setWindowPinned, openTemp, presentTemp, registerEscapeSurface }) {
 			const { useEffect, useLayoutEffect, useRef, useState } = React;
 			const h = React.createElement;
+			// The main composer's effort kit (client.js) shared via globalThis: colors,
+			// star field, gradient math and choice building are the exact same objects.
+			const effortKit = typeof globalThis !== "undefined" ? globalThis.__dshBetterExperienceEffort : undefined;
 			const { geometryKey, clampGeometry, resizeHandles, storedGeometry, persistGeometry, dockBounds, clampDockGeometry } = geometry;
 			// Only public primitives. No native pop-out/window glyph is exported:
 			// that one uses a small semantic SVG, not Pin or a text-arrow substitute.
@@ -346,16 +351,255 @@ window.__ModuleLoader__.load({
 					: choiceSelect({ label: "模型", value, disabled, onChange }, options),
 					models.status === "error" ? h("span", { className: "dsh-btw-err", role: "status" }, " 模型列表加载失败：" + models.error, " ", h("button", { type: "button", onClick: loadModels }, "重试")) : null);
 			}
+			// ── reasoning-effort slider: the same shared kit as the main composer ──
+			// All colors, star fields, gradient math, and choice building come from
+			// the main page's own effort helpers (exposed by client.js), never a copy.
+			function btwEffortIndex(choices, value) {
+				if (!Array.isArray(choices) || choices.length === 0) return 0;
+				let index = choices.findIndex((choice) => (choice.effort ?? null) === (value ?? null));
+				if (index < 0) index = choices.findIndex((choice) => choice.effort === undefined);
+				return index < 0 ? 0 : index;
+			}
+
+			function BtwEffortSlider({ choices, index, disabled, onChange }) {
+				const kit = effortKit;
+				const list = Array.isArray(choices) ? choices : [];
+				const lastIndex = Math.max(0, list.length - 1);
+				const currentIndex = Math.max(0, Math.min(lastIndex, Number(index) || 0));
+				const [dragRatio, setDragRatio] = useState(null);
+				const trackRef = useRef(null);
+				const pointerActiveRef = useRef(false);
+				const pointerIdRef = useRef(null);
+				const dragStartXRef = useRef(0);
+				const dragStartIndexRef = useRef(null);
+				const dragMovedRef = useRef(false);
+				const dragRatioRef = useRef(null);
+				const inactive = disabled === true || list.length <= 1;
+
+				const ratioFromClientX = (clientX) => {
+					if (typeof clientX !== "number" || !Number.isFinite(clientX)) return null;
+					const node = trackRef.current;
+					const rect = node && typeof node.getBoundingClientRect === "function" ? node.getBoundingClientRect() : null;
+					if (!rect || !(rect.width > 0)) return null;
+					const inset = kit.EFFORT_INSET_PX;
+					const usable = rect.width - inset * 2;
+					if (!(usable > 0)) return 0;
+					return Math.max(0, Math.min(1, (clientX - rect.left - inset) / usable));
+				};
+				const chooseIndex = (target) => {
+					if (inactive || !Number.isInteger(target) || target < 0 || target > lastIndex) return;
+					if (target === currentIndex) return;
+					const choice = list[target];
+					if (choice) onChange(choice.effort ?? "");
+				};
+				const releasePointerCapture = (event) => {
+					const el = event?.currentTarget || trackRef.current;
+					try {
+						if (el && typeof el.releasePointerCapture === "function" && event?.pointerId !== undefined) el.releasePointerCapture(event.pointerId);
+					} catch { /* capture may already be released */ }
+				};
+				const clearPointerState = () => {
+					pointerActiveRef.current = false;
+					pointerIdRef.current = null;
+					dragStartIndexRef.current = null;
+					dragMovedRef.current = false;
+					dragRatioRef.current = null;
+					setDragRatio(null);
+				};
+				const onPointerDown = (event) => {
+					event.stopPropagation?.();
+					if (inactive || pointerActiveRef.current) return;
+					if (event.button !== undefined && event.button !== 0) return;
+					pointerActiveRef.current = true;
+					pointerIdRef.current = event.pointerId ?? null;
+					dragStartXRef.current = typeof event.clientX === "number" && Number.isFinite(event.clientX) ? event.clientX : 0;
+					const startRatio = ratioFromClientX(event.clientX);
+					dragStartIndexRef.current = startRatio === null ? currentIndex : (lastIndex === 0 ? 0 : Math.round(startRatio * lastIndex));
+					dragMovedRef.current = false;
+					dragRatioRef.current = null;
+					const el = event.currentTarget || trackRef.current;
+					try { if (el && typeof el.focus === "function") el.focus({ preventScroll: true }); } catch { /* ignore */ }
+					try { if (el && typeof el.setPointerCapture === "function" && event.pointerId !== undefined) el.setPointerCapture(event.pointerId); } catch { /* ignore */ }
+				};
+				const onPointerMove = (event) => {
+					event.stopPropagation?.();
+					if (!pointerActiveRef.current || inactive) return;
+					if (pointerIdRef.current !== null && event.pointerId !== undefined && event.pointerId !== pointerIdRef.current) return;
+					const clientX = event.clientX;
+					if (!dragMovedRef.current) {
+						if (typeof clientX !== "number" || !Number.isFinite(clientX)) return;
+						if (Math.abs(clientX - dragStartXRef.current) <= kit.EFFORT_DRAG_THRESHOLD_PX) return;
+						dragMovedRef.current = true;
+					}
+					const ratio = ratioFromClientX(clientX);
+					if (ratio === null) return;
+					dragRatioRef.current = ratio;
+					setDragRatio(ratio);
+					event.preventDefault?.();
+				};
+				const onPointerUp = (event) => {
+					if (!pointerActiveRef.current) return;
+					if (pointerIdRef.current !== null && event.pointerId !== undefined && event.pointerId !== pointerIdRef.current) return;
+					const wasDragging = dragMovedRef.current;
+					const endRatio = ratioFromClientX(event.clientX);
+					const ratio = endRatio !== null ? endRatio : dragRatioRef.current;
+					let target = null;
+					if (wasDragging || endRatio !== null) target = ratio === null ? null : (lastIndex === 0 ? 0 : Math.round(ratio * lastIndex));
+					else target = dragStartIndexRef.current;
+					pointerActiveRef.current = false;
+					pointerIdRef.current = null;
+					dragStartIndexRef.current = null;
+					dragMovedRef.current = false;
+					dragRatioRef.current = null;
+					setDragRatio(null);
+					releasePointerCapture(event);
+					if (target !== null) chooseIndex(target);
+				};
+				const onPointerCancel = (event) => {
+					if (!pointerActiveRef.current) return;
+					clearPointerState();
+					releasePointerCapture(event);
+				};
+				const onKeyDown = (event) => {
+					event.stopPropagation?.();
+					if (inactive) return;
+					let next = null;
+					if (event.key === "ArrowRight" || event.key === "ArrowUp") next = Math.min(lastIndex, currentIndex + 1);
+					else if (event.key === "ArrowLeft" || event.key === "ArrowDown") next = Math.max(0, currentIndex - 1);
+					else if (event.key === "Home") next = 0;
+					else if (event.key === "End") next = lastIndex;
+					if (next === null) return;
+					event.preventDefault?.();
+					chooseIndex(next);
+				};
+
+				const clampedDrag = dragRatio === null ? null : Math.max(0, Math.min(1, dragRatio));
+				const previewIndex = clampedDrag === null ? currentIndex : (lastIndex === 0 ? 0 : Math.max(0, Math.min(lastIndex, Math.round(clampedDrag * lastIndex))));
+				const liveRatio = clampedDrag === null ? (lastIndex === 0 ? 0 : currentIndex / lastIndex) : clampedDrag;
+				const liveCosmic = kit.effortCosmicAtRatio(list, liveRatio);
+				const cosmicFrame = liveCosmic.starIntensity >= 0.85;
+				const displayChoice = list[Math.max(0, Math.min(lastIndex, previewIndex))];
+				const fullLabel = displayChoice?.label || displayChoice?.shortLabel || "Off";
+				const position = kit.effortPosition(liveRatio);
+				const fillWidth = kit.effortFillWidth(liveRatio);
+				const tooltip = inactive ? `推理等级：${fullLabel}` : `推理等级：${fullLabel}（拖动或点击切换）`;
+
+				const tickNodes = list.map((choice, i) => {
+					const stopRatio = lastIndex === 0 ? 0 : i / lastIndex;
+					return h("span", {
+						key: choice.key,
+						className: "dsh-be-effort-tick",
+						"data-effort-index": i,
+						"data-passed": stopRatio <= liveRatio ? "true" : "false",
+						"data-color": choice.color,
+						style: { left: kit.effortPosition(stopRatio) },
+						onClick: (event) => { event.stopPropagation?.(); chooseIndex(i); },
+					});
+				});
+				const starNodes = kit.EFFORT_STARS.map((star, i) => {
+					const starState = kit.effortStarState(star, liveCosmic.starIntensity);
+					return h("span", {
+						key: `star-${i}`,
+						className: "dsh-be-effort-star",
+						"data-active": starState.active ? "true" : "false",
+						"data-size": String(star.size),
+						"data-threshold": String(star.threshold),
+						style: {
+							left: `${star.x}%`,
+							top: `${star.y}%`,
+							width: `${star.size}px`,
+							height: `${star.size}px`,
+							opacity: starState.opacity,
+							"--dsh-be-star-opacity": String(starState.opacity),
+							"--dsh-be-star-anim": `dsh-be-effort-star-twinkle-${star.anim}`,
+							"--dsh-be-star-duration": `${star.duration}s`,
+							"--dsh-be-star-delay": `${star.delay}s`,
+						},
+					});
+				});
+
+				return h("div", {
+					className: `dsh-be-effort-menu${inactive ? " is-disabled" : ""}${cosmicFrame ? " is-cosmic" : ""}`,
+					"data-better-experience-effort-menu": "",
+					"data-effort-id": displayChoice?.effort ?? "default",
+					"data-color": liveCosmic.color,
+					"data-text-color": liveCosmic.text,
+					"data-star-intensity": String(liveCosmic.starIntensity),
+					"data-cosmic": cosmicFrame ? "true" : "false",
+					"data-dragging": dragRatio !== null ? "true" : undefined,
+					title: tooltip,
+					style: {
+						"--dsh-be-effort-color": liveCosmic.color,
+						"--dsh-be-effort-text": liveCosmic.text,
+						"--dsh-be-effort-glow": liveCosmic.glow,
+						"--dsh-be-effort-glow-alpha": String(liveCosmic.glowAlpha),
+						"--dsh-be-effort-star-intensity": String(liveCosmic.starIntensity),
+						"--dsh-be-effort-g0": liveCosmic.gradient[0],
+						"--dsh-be-effort-g1": liveCosmic.gradient[1],
+						"--dsh-be-effort-g2": liveCosmic.gradient[2],
+					},
+				},
+					h("div", { className: "dsh-be-effort-head" },
+						h("span", { className: "dsh-be-effort-title" }, "推理等级"),
+						h("span", { className: "dsh-be-effort-value" }, fullLabel),
+					),
+					h("div", {
+						ref: trackRef,
+						className: "dsh-be-effort-range",
+						role: "slider",
+						tabIndex: inactive ? -1 : 0,
+						"aria-label": "推理等级",
+						"aria-valuemin": 0,
+						"aria-valuemax": lastIndex,
+						"aria-valuenow": previewIndex,
+						"aria-valuetext": `推理等级：${fullLabel}`,
+						"aria-disabled": inactive ? "true" : undefined,
+						title: tooltip,
+						onPointerDown,
+						onPointerMove,
+						onPointerUp,
+						onPointerCancel,
+						onClick: (event) => event.stopPropagation?.(),
+						onKeyDown,
+					},
+						h("span", { className: "dsh-be-effort-track", "aria-hidden": "true" },
+							h("span", {
+								className: "dsh-be-effort-fillLayer",
+								style: {
+									clipPath: `inset(0 calc(100% - ${fillWidth}) 0 0 round 999px)`,
+									WebkitClipPath: `inset(0 calc(100% - ${fillWidth}) 0 0 round 999px)`,
+								},
+							},
+								h("span", { className: "dsh-be-effort-fill" }),
+								h("span", { className: "dsh-be-effort-stars" }, ...starNodes)),
+							...tickNodes),
+						h("span", { className: "dsh-be-effort-thumb", "aria-hidden": "true", style: { left: position } }),
+					),
+				);
+			}
+
 			function ComposerModelMenu({ value, onChange, disabled, sourceId, effort, onEffortChange, models }) {
 				const [open, setOpen] = useState(false), [pane, setPane] = useState("root"), [info, setInfo] = useState(null);
 				const request = useRef(null);
-				const model = models.providers.flatMap(p => p.models.map(m => ({ ...m, key: modelKey(p.id, m.id), provider: p.id }))).find(m => m.key === value);
-				const modelLabel = value === "default" ? "默认" : model?.name || "已保存模型不可用";
+				const allModels = models.providers.flatMap(p => p.models.map(m => ({ ...m, key: modelKey(p.id, m.id), provider: p.id })));
+				const model = allModels.find(m => m.key === value);
 				const current = info?.value === value ? info : null;
-				const levels = current?.reasoning?.efforts || [];
-				const effortLabel = effort ? levels.find(level => level.id === effort)?.name || effort : "";
+				const resolvedModel = value === "default" && current && current.provider && current.model
+					? allModels.find(m => m.key === modelKey(current.provider, current.model)) : undefined;
+				const modelLabel = value === "default"
+					? (resolvedModel?.name || (typeof current?.name === "string" && current.name) || "默认")
+					: model?.name || "已保存模型不可用";
+				const reasoning = current?.reasoning;
+				const choices = effortKit ? effortKit.buildEffortChoices(reasoning, current?.provider || model?.provider) : [];
+				const effortValue = effort !== "" && effort !== undefined ? effort : (current?.selectedEffort ?? undefined);
+				const effortIdx = btwEffortIndex(choices, effortValue);
+				const effortLabel = choices[effortIdx]?.label || "";
 				const close = () => { setOpen(false); setPane("root"); };
-				useEffect(() => () => { request.current = null; }, [value, sourceId]);
+				useEffect(() => {
+					request.current = null;
+					void resolveOptions();
+					return () => { request.current = null; };
+				}, [value, sourceId]);
 				useEffect(() => { if (disabled && open) close(); }, [disabled, open]);
 				async function resolveOptions() {
 					const token = request.current = {};
@@ -378,45 +622,36 @@ window.__ModuleLoader__.load({
 					Icon ? h(Icon, { size: 16, "aria-hidden": true }) : null,
 					h("span", null, name), h("span", { className: "dsh-btw-model-detail" }, detail),
 					canDrill ? DrillIcon ? h(DrillIcon, { size: 12, "aria-hidden": true }) : "›" : null);
-				const back = { id: "back", label: h("span", { className: "dsh-btw-model-menu-row" }, BackIcon ? h(BackIcon, { size: 12, "aria-hidden": true }) : "‹", pane === "model" ? "模型" : "推理强度") };
+				const back = { id: "back", label: h("span", { className: "dsh-btw-model-menu-row" }, BackIcon ? h(BackIcon, { size: 12, "aria-hidden": true }) : "‹", "模型") };
 				const items = pane === "root" ? [
 					{ id: "model", label: menuRow("模型", modelLabel, LabelIcon) },
-					...(current?.loading || current?.error || levels.length ? [{ id: "effort", label: menuRow("推理强度", effortLabel || (current?.loading ? "加载中…" : "默认"), SharedThinkIcon) }] : []),
+					...(effortKit && choices.length ? [{ id: "effort-slider", label: h(BtwEffortSlider, { choices, index: effortIdx, disabled, onChange: onEffortChange }) }]
+						: current?.loading ? [{ id: "effort-loading", label: menuRow("推理等级", "加载中…", SharedThinkIcon, false) }] : []),
 				] : pane === "model" ? [
-					back, { id: "default", label: "默认" },
-					...models.providers.flatMap(p => p.models.map(m => ({ id: modelKey(p.id, m.id), label: menuRow(m.name, p.id, null, false) }))),
-				] : [
 					back,
-					...(current?.loading ? [{ id: "loading", label: "正在加载…" }] : current?.error ? [{ id: "retry", label: "重试" }] : [
-						{ id: "effort:", label: "默认强度" },
-						...levels.map(level => ({ id: "effort:" + level.id, label: level.name || level.id })),
-					]),
-				];
+					...models.providers.flatMap(p => p.models.map(m => ({ id: modelKey(p.id, m.id), label: menuRow(m.name, p.id, null, false) }))),
+				] : [];
 				return h(SharedMenu, {
 					open: open && !disabled, onClose: close, portal: true, side: "top", align: "end", autoFocus: true,
 					className: "dsh-btw-picker", listClassName: "dsh-btw-picker-menu dsh-btw-model-menu", items,
-					selectedId: pane === "model" ? value : pane === "effort" ? "effort:" + effort : undefined,
+					selectedId: pane === "model" ? value : undefined,
 					onSelect: id => {
 						if (!open || disabled || !items.some(item => item.id === id)) return;
 						if (id === "back") { setPane("root"); return; }
-						if (pane === "root") { setPane(id); return; }
+						if (pane === "root") { if (id === "model") setPane("model"); return; }
 						if (pane === "model") { onChange(id); close(); return; }
-						if (id === "retry") { void resolveOptions(); return; }
-						if (id.startsWith("effort:")) {
-							onEffortChange(id.slice(7));
-							close();
-						}
 					},
 					anchor: h("button", { type: "button", className: "dsh-btw-model-trigger", disabled,
-						"aria-label": "模型：" + modelLabel + (effortLabel ? " · " + effortLabel : ""), title: value === "default" ? (sourceId ? "跟随来源会话" : "使用 DSH 默认模型") : modelLabel,
+						"aria-label": "模型：" + modelLabel + (effortLabel ? " · " + effortLabel : ""), title: value === "default" ? (sourceId ? "跟随来源会话" : "使用 DSH 默认模型") + (modelLabel !== "默认" ? "：" + modelLabel : "") : modelLabel,
 						"aria-haspopup": "menu", "aria-expanded": open && !disabled,
 						onClick: () => { if (open) close(); else show(); },
-						onKeyDown: e => { if (!open && !e.defaultPrevented && !e.ctrlKey && !e.metaKey && !e.altKey && !e.isComposing && !e.nativeEvent?.isComposing && e.keyCode !== 229 && (e.key === "ArrowDown" || e.key === "ArrowUp")) { e.preventDefault(); e.stopPropagation(); show(); } },
+						onKeyDown: e => { if (!open && !e.defaultPrevented && !e.ctrlKey && !e.metaKey && !e.altKey && !e.isComposing && !e.nativeEvent?.isComposing && e.keyCode !== 229 && (e.key === "ArrowDown" || e.key === "ArrowUp")) { e.preventDefault(); show(); } },
 					}, LabelIcon ? h(LabelIcon, { className: "dsh-btw-model-icon", size: 16, "aria-hidden": true }) : null,
 						h("span", { className: "dsh-btw-model-label" }, modelLabel), effortLabel ? h("span", { className: "dsh-btw-model-detail" }, effortLabel) : null,
 						SharedChevron ? h(SharedChevron, { size: 12, "aria-hidden": true }) : "⌄"),
 				});
 			}
+
 			function ReasoningSelect({ controller, choice, sourceId, value }) {
 				const [info, setInfo] = useState(null);
 				const request = useRef(null);
@@ -649,7 +884,7 @@ window.__ModuleLoader__.load({
 				const patch = (fields) => controller?.store.patch(fields);
 				const { beginTemp, sendTemp, closeTemp, insertSelected, toggleMessage } = controller;
 				const draft = s.draft, setDraft = (value) => patch({ draft: value });
-				const bodyRef = useRef(null), transcriptRef = useRef(null), followRef = useRef(null), taRef = useRef(null), fileInputRef = useRef(null), rowRef = useRef(null), composing = useRef(false), modalRef = useRef(null), drag = useRef(null), resizing = useRef(null);
+				const bodyRef = useRef(null), transcriptRef = useRef(null), followRef = useRef(null), taRef = useRef(null), rowRef = useRef(null), composing = useRef(false), modalRef = useRef(null), drag = useRef(null), resizing = useRef(null);
 				useLayoutEffect(() => {
 					const panel = modalRef.current, id = s.originId;
 					if (!inline || !alignSourceComposer || !panel || !id || typeof ResizeObserver !== "function") return;
@@ -814,10 +1049,6 @@ window.__ModuleLoader__.load({
 					for (const item of items) if (item && item.kind === "file" && /^image\//.test(item.type || "")) { const file = item.getAsFile?.(); if (file) files.push(file); }
 					if (files.length) { e.preventDefault(); readDraftImages(files); }
 				};
-				const onChooseImages = (e) => {
-					readDraftImages(e.target?.files);
-					e.target.value = "";
-				};
 				const onDropImages = (e) => {
 					e.preventDefault(); setImageDragOver(false);
 					readDraftImages(e.dataTransfer?.files);
@@ -876,7 +1107,7 @@ window.__ModuleLoader__.load({
 							},
 							onPointerUp: () => { drag.current = null; }, onPointerCancel: () => { drag.current = null; }, onLostPointerCapture: () => { drag.current = null; },
 						},
-							h("div", { className: "dsh-btw-mtitles" }, h("div", { className: "dsh-btw-mtitle" }, "btw"),
+							h("div", { className: "dsh-btw-mtitles" }, h("div", { className: "dsh-btw-mtitle" }, "侧边栏对话"),
 								h("div", { className: "dsh-btw-msub" }, s.phase === "opening" ? "正在开启…" : s.phase === "closing" ? "正在清理…" : s.phase === "error" ? "清理未完成" : "")),
 							!dock && !inline && !(standalone && !s.originId) ? iconButton({ label: "新建临时聊天", icon: actionGlyph("new"), disabled: s.phase === "closing", onClick: () => openTemp(s.cwd, s.originId, "overlay") }) : null,
 							s.originId && s.messages.some((m) => !m.streaming && !m.error) ? iconButton({ label: "选择消息", pressed: s.selecting, tooltip: s.selecting ? "取消选择消息" : "选择消息", icon: actionGlyph("select"), disabled: s.phase === "closing", onClick: () => patch({ selecting: !s.selecting, selected: [], insertionError: "", insertionNotice: "" }) }) : null,
@@ -905,7 +1136,7 @@ window.__ModuleLoader__.load({
 							draftImages.length ? h("div", { className: "dsh-btw-imgrow", style: { display: "flex", flexWrap: "wrap", gap: "6px", padding: "8px 8px 0" } }, draftImages.map((img, i) => h("div", { key: i, style: { position: "relative", display: "inline-flex" } }, h("img", { src: img.preview, alt: img.name || "图片", style: { width: "46px", height: "46px", objectFit: "cover", borderRadius: "6px", border: "1px solid rgba(127,127,127,0.35)" } }), h("button", { type: "button", "aria-label": "移除图片", title: "移除图片", onClick: () => setDraftImages((prev) => prev.filter((_, j) => j !== i)), style: { position: "absolute", top: "-6px", right: "-6px", width: "16px", height: "16px", padding: 0, border: "none", borderRadius: "50%", background: "#444", color: "#fff", fontSize: "11px", lineHeight: "16px", cursor: "pointer" } }, "×")))) : null,
 							h("textarea", { className: "dsh-btw-mta", ref: taRef, value: draft, rows: 1, onPaste: onPasteImages, "aria-label": "BTW 输入框", "data-manual": small && editorHeight !== null || undefined,
 								style: small && editorHeight !== null ? { "--btw-composer-height": clampEditor(editorHeight) + "px", maxHeight: maxEditor } : undefined, disabled: !["active", "configuring"].includes(s.phase), placeholder: small ? "问点什么… Enter 发送，Shift+Enter 换行" : "问点什么…", onChange: (e) => setDraft(e.target.value), onKeyDown: onKey, onCompositionStart: () => { composing.current = true; }, onCompositionEnd: () => { setTimeout(() => { composing.current = false; }, 10); } }),
-							h("div", { className: "dsh-btw-tools" }, h("input", { ref: fileInputRef, type: "file", accept: "image/png,image/jpeg,image/webp,image/gif", multiple: true, hidden: true, onChange: onChooseImages }), h("button", { type: "button", className: "dsh-btw-control", onClick: () => fileInputRef.current?.click?.(), disabled: !["active", "configuring"].includes(s.phase), title: "选择图片", "aria-label": "选择图片" }, "图片"), ...(inline ? [
+							h("div", { className: "dsh-btw-tools" }, ...(inline ? [
 								h("div", { className: "dsh-btw-composer-leading" }, contextPicker),
 								h("div", { className: "dsh-btw-composer-trailing" }, modelPicker, reasoningPicker, voice, sendButton),
 							] : [contextPicker, modelPicker, reasoningPicker, voice, sendButton])))) : null,

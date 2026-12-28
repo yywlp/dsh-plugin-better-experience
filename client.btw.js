@@ -19,11 +19,11 @@
  * Keep these SHA-256 stamps current when changing a sibling so browsers cannot
  * reuse an immutable older chunk after a host restart. The test suite verifies
  * every stamp against the corresponding file.
- * client.controllers.js: 213758fb6377729e65a1d4a2d1039e6eb0daf04b409a88b0e2154b9a68f456dd
+ * client.controllers.js: 9d5394b14fbacc0cfd29e873579e94ecbb8a584e331c6367e4cdb7aafad95a63
  * client.geometry.js: 61cdc589ebdced5e5e64ae119593771921e17c719499fd518ce381179b7f27d7
  * client.messages.js: 5f090a74b6e8bf1ca24120dd42f6ec87ca02ba857e0e0c7f939b2e102b89c268
- * client.settings.js: a7126fc3ff60ce1c65cc1e43a4dc71e72d4a9ac887b3c852f2f42d033f79bd47
- * client.views.js: 7967c9fd0139dfea4d2e31419b28c86333f9e5fcad0930871f51ade4c29e44dd
+ * client.settings.js: 332dff1ee8dd0bd730caa251175de992218fc0b4ae310dac7518e387dd1a062a
+ * client.views.js: 74545faee346a19108c4ceb4826f6a0fc295b081f56322cc2482759900197649
  */
 window.__ModuleLoader__.load({
 	id: "dsh-plugin-better-experience",
@@ -153,10 +153,18 @@ window.__ModuleLoader__.load({
 
 		// Settings are projected from the official form scope; defaults preserve
 		// the pre-settings behaviour while the scope is loading or unavailable.
-		const DEFAULTS = { askContextMode: "recent", tempContextMode: "none", askModelMode: "default", tempModelMode: "default", askProvider: "", askModel: "", tempProvider: "", tempModel: "", showAskChip: true, enableSlash: true, showTempEntry: true, showGlobalTempEntry: true, enableChime: true, enableTray: true, enableProjectTint: true, enableBadge: true, enableCtrlExplorer: true, enableSessionPrompt: true, askPresentation: "sidebar", chipPresentation: "sidebar", slashPresentation: "sidebar", headerPresentation: "sidebar", tempWindowPinned: false, tempRememberPosition: true };
+		const DEFAULTS = { askContextMode: "recent", tempContextMode: "none", askModelMode: "default", tempModelMode: "default", askProvider: "", askModel: "", tempProvider: "", tempModel: "", showAskChip: true, enableSlash: true, showTempEntry: true, showGlobalTempEntry: true, enableChime: true, enableTray: true, enableProjectTint: true, enableBadge: true, enableCtrlExplorer: true, enableSessionPrompt: true, enableEffortSlider: true, askPresentation: "sidebar", chipPresentation: "sidebar", slashPresentation: "sidebar", headerPresentation: "sidebar", tempWindowPinned: false, tempRememberPosition: true };
 		const prefs = createStore(DEFAULTS);
 		const catalog = createStore({ status: "loading", providers: [], error: "" });
 		let settingsScope = null, modelsTask = null;
+		let settingsEpoch = 0, settingSeq = 0;
+		const pendingSettings = new Map();
+		const settingQueues = new Map();
+		function resetSettingWrites() {
+			settingsEpoch++;
+			pendingSettings.clear();
+			settingQueues.clear();
+		}
 		function projectSettings() {
 			const snap = settingsScope?.getSnapshot();
 			const value = snap?.status === "ready" && snap.value && typeof snap.value === "object" ? snap.value : {};
@@ -169,12 +177,16 @@ window.__ModuleLoader__.load({
 			const legacy = validPosition(next.askPresentation) ? next.askPresentation : DEFAULTS.askPresentation;
 			for (const key of ["chipPresentation", "slashPresentation"]) if (!validPosition(value[key])) next[key] = legacy;
 			if (!validPosition(next.headerPresentation)) next.headerPresentation = DEFAULTS.headerPresentation;
+			// Keep optimistic values over stale/echoed host projections while writes
+			// are in flight, so an older snapshot can never bounce a just-clicked switch.
+			for (const [key, pending] of pendingSettings) if (Object.hasOwn(next, key)) next[key] = pending.value;
 			// One shared context and model. Stored temp* may still differ until the next save;
 			// the running client follows ask* so the card and both seats agree.
 			next.tempContextMode = next.askContextMode;
 			next.tempModelMode = next.askModelMode;
 			next.tempProvider = next.askProvider;
 			next.tempModel = next.askModel;
+			for (const [key, pending] of pendingSettings) if (Object.hasOwn(next, key)) next[key] = pending.value;
 			prefs.patch(next);
 		}
 		function loadModels() {
@@ -212,22 +224,22 @@ window.__ModuleLoader__.load({
 
 		// A short-lived entry intent, never a second chat/message owner. Once a
 		// source claims it, only its ordinary controller owns draft/history/child.
-		const dockIntent = createStore({ requested: false, sourceId: null, draft: "", presentation: "dock" });
-		function requestAsk(sourceId = null, draft = "", presentation = prefs.state.chipPresentation) {
+		const dockIntent = createStore({ requested: false, sourceId: null, draft: "", presentation: "dock", forceNew: false });
+		function requestAsk(sourceId = null, draft = "", presentation = prefs.state.chipPresentation, forceNew = false) {
 			if (unloading) return;
 			// A ready, matching source needs no post-paint intent handoff. In
 			// particular, reopening a minimized chat must not flash a loading row.
 			const source = originSnapshot;
 			if (ui && source?.sessionId === sourceId && !source.removed) {
 				if (dockIntent.state.requested) cancelDockIntent();
-				openAsk(source.cwd, sourceId, draft, source.text, presentation);
+				openAsk(source.cwd, sourceId, draft, source.text, presentation, forceNew);
 				return;
 			}
-			dockIntent.patch({ requested: true, sourceId, draft, presentation });
+			dockIntent.patch({ requested: true, sourceId, draft, presentation, forceNew });
 			void loadUI();
 		}
 		function cancelDockIntent(sourceId) {
-			if (sourceId === undefined || dockIntent.state.sourceId === sourceId) dockIntent.patch({ requested: false, sourceId: null, draft: "" });
+			if (sourceId === undefined || dockIntent.state.sourceId === sourceId) dockIntent.patch({ requested: false, sourceId: null, draft: "", forceNew: false });
 			for (const [key, entry] of pendingEntries) if (entry.presentation === "dock" && (sourceId === undefined || entry.originId === sourceId)) pendingEntries.delete(key);
 			changedTemp();
 		}
@@ -274,7 +286,8 @@ window.__ModuleLoader__.load({
 					const { cwd, text } = btwCommandSource(sessionId);
 					if (!cwd) return { kind: "error", text: "找不到这个会话的工作目录，未发送" };
 					const askText = question || "请看图片。";
-					const controller = openAsk(cwd, sessionId, "", text, prefs.state.slashPresentation);
+					// A submitted /btw always owns a fresh chat; ordinary ask entries resume one.
+					const controller = openAsk(cwd, sessionId, "", text, prefs.state.slashPresentation, true);
 					if (!controller) return { kind: "error", text: "顺便问还在打开，请稍候再试" };
 					const state = controller.store.state;
 					if (state.phase === "configuring") {
@@ -297,56 +310,78 @@ window.__ModuleLoader__.load({
 			void loadUI().then((ready) => {
 				if (!ready || unloading) return;
 				const { cwd, text } = btwCommandSource(sessionId);
-				if (cwd) openAsk(cwd, sessionId, "", text, prefs.state.slashPresentation);
+				if (cwd) openAsk(cwd, sessionId, "", text, prefs.state.slashPresentation, true);
 			});
 		}
 
-		/** Authorized, already-loaded completed source text for a child prefix. */
+		/** Recent authorized source text through the last answered turn of the main chat. */
 		function transcriptOf(snap) {
-			if (!Array.isArray(snap?.nodes)) return "";
-			const parts = [], limit = 48_000;
-			let size = 0, i = snap.nodes.length - 1, hasEntry = false;
-			const prepend = (text) => {
-				if (size >= limit) return;
-				const suffix = text.slice(-Math.min(limit - size, text.length));
-				parts.push(suffix); size += suffix.length;
-			};
-			const content = (blocks, key, label) => {
-				if (!Array.isArray(blocks) || !blocks.some(block => block?.[key] === "text" && typeof block.text === "string" && block.text.length)) return false;
-				if (hasEntry) prepend("\n\n");
-				hasEntry = true;
-				for (let j = blocks.length - 1; j >= 0 && size < limit; j--) {
-					const block = blocks[j];
-					if (block?.[key] === "text" && typeof block.text === "string") prepend(block.text);
+			// DSH 0.3 exposed a legacy node array; 0.4 publishes a keyed native snapshot
+			// with order + nodes and marks each finished turn with a turn-tail node.
+			if (!Array.isArray(snap?.nodes) && Array.isArray(snap?.legacy?.nodes)) snap = snap.legacy;
+			const legacy = Array.isArray(snap?.nodes);
+			let nodes = legacy ? snap.nodes : null, end = nodes ? nodes.length - 1 : -1;
+			if (!legacy && snap && Array.isArray(snap.order) && typeof snap.nodes?.get === "function") {
+				nodes = [];
+				for (const key of snap.order) {
+					const node = snap.nodes.get(key);
+					if (node) nodes.push(node);
 				}
-				prepend(label);
-				return true;
+				// A running reply is not yet an answer. Stop at the latest closed turn
+				// with a finalized closing reply, excluding any later in-flight turn.
+				end = nodes.length - 1;
+				while (end >= 0 && !(nodes[end]?.kind === "turn-tail" && nodes[end].data?.closing)) end--;
+			}
+			if (!nodes || end < 0) return "";
+			// Spend the transcript budget on dialogue first. Tool output has its own
+			// allowance so a large file or UI dump cannot evict real questions and
+			// completed answers from the recent context.
+			const DIALOGUE_LIMIT = 44_000, DIALOGUE_ENTRY_LIMIT = 20_000, TOOL_LIMIT = 4_000, TOOL_ENTRY_LIMIT = 1_200;
+			const entries = [];
+			let dialogueSize = 0, toolSize = 0;
+			const textOf = (blocks, key) => !Array.isArray(blocks) ? "" : blocks.filter(block => block?.[key] === "text" && typeof block.text === "string" && block.text.length).map(block => block.text).join("");
+			const addEntry = (role, text) => {
+				if (!text) return;
+				const isTool = role === "Tool", used = isTool ? toolSize : dialogueSize, limit = isTool ? TOOL_LIMIT : DIALOGUE_LIMIT;
+				if (used >= limit) return;
+				const excerpt = text.slice(-Math.min(limit - used, isTool ? TOOL_ENTRY_LIMIT : DIALOGUE_ENTRY_LIMIT));
+				entries.push(role + ": " + excerpt);
+				if (isTool) toolSize += excerpt.length; else dialogueSize += excerpt.length;
+			};
+			const collectTool = (tool) => {
+				const pending = [{ tool, body: false }];
+				while (pending.length && toolSize < TOOL_LIMIT) {
+					const { tool: current, body } = pending.pop();
+					if (current?.kind !== "tool-result") continue;
+					if (body) { addEntry("Tool", textOf(current.content, "type")); continue; }
+					pending.push({ tool: current, body: true });
+					// Stack visits last child first, then the root's own text; entries are
+					// reversed below, so the root and its sub-calls read chronologically.
+					if (Array.isArray(current.subCalls)) for (const child of current.subCalls) pending.push({ tool: child, body: false });
+				}
 			};
 			// Only the loaded recent window is authorized here. Walk its completed
-			// evidence backwards and stop once the final 48k suffix is full; never
-			// prefix-clip an individual message or join unbounded history first.
-			for (; i >= 0 && size < limit; i--) {
-				const node = snap.nodes[i];
-				if (node?.kind === "user") content(node.content, "type", "User: ");
-				else if (node?.kind === "assistant") content(node.blocks, "kind", "Assistant: ");
-				else if (node?.kind === "tool-result") {
-					const pending = [{ tool: node, body: false }];
-					while (pending.length && size < limit) {
-						const { tool, body } = pending.pop();
-						if (tool?.kind !== "tool-result") continue;
-						if (body) { content(tool.content, "type", "Tool: "); continue; }
-						pending.push({ tool, body: true });
-						// Stack visits last child first, then the root's own text.
-						if (Array.isArray(tool.subCalls)) for (const child of tool.subCalls) pending.push({ tool: child, body: false });
-					}
+			// evidence backwards; each bucket keeps the newest suffix that fits.
+			for (let i = end; i >= 0 && dialogueSize < DIALOGUE_LIMIT; i--) {
+				const node = nodes[i];
+				if (legacy) {
+					if (node?.kind === "user") addEntry("User", textOf(node.content, "type"));
+					else if (node?.kind === "assistant") addEntry("Assistant", textOf(node.blocks, "kind"));
+					else if (node?.kind === "tool-result") collectTool(node);
+					continue;
 				}
+				if (node?.kind === "user" || node?.kind === "steering") addEntry("User", textOf(node.data?.content, "type"));
+				else if (node?.kind === "assistant-step") {
+					const data = node.data;
+					if (data?.finalNode && (data.status === "settled" || data.status === "interrupted")) addEntry("Assistant", textOf(data.blocks, "kind"));
+				} else if (node?.kind === "tool-call") collectTool(node.data?.root);
 			}
-			return parts.reverse().join("");
+			return entries.reverse().join("\n\n");
 		}
 
 		// Complete recorded text uses the cold-safe Remote events API, never a
 		// projection, activation or surface fold (which would erase compacted text).
-		const ALL_LIMIT = 1024 * 1024, ALL_TTL = 60_000, SERIALIZER_VERSION = 1;
+		const ALL_LIMIT = 8 * 1024 * 1024, ALL_CACHE_MAX = 16 * 1024 * 1024, ALL_TTL = 60_000, SERIALIZER_VERSION = 2;
 		const allCache = new Map(), allReads = new Map(), allHeads = new Map(), contextSearches = new Set();
 		let historyRemote = null, historyConnection = null, historyEpoch = 0;
 		const utf8Size = (text) => new TextEncoder().encode(text).length;
@@ -357,15 +392,44 @@ window.__ModuleLoader__.load({
 			for (const [key, read] of allReads) if (!sourceId || read.sourceId === sourceId) { read.abort.abort(); allReads.delete(key); }
 			for (const [key, head] of allHeads) if (!sourceId || key === sourceId) { head.abort.abort(); allHeads.delete(key); }
 		}
+		// Normalize recorded events into readable dialogue. Injected system reminders,
+		// reasoning streams and raw tool payloads are not conversation and must not
+		// crowd out actual questions, answers and outcomes. This operates only on
+		// the committed events returned by the authorized source reader.
 		function recordedText(event) {
-			const data = event.data;
-			const message = event.type === "user/message" ? data : data?.message;
-			const content = ["user/message", "assistant/message", "tool/result"].includes(event.type) ? message?.content : null;
-			const text = Array.isArray(content) ? content.filter((b) => b?.type === "text" && typeof b.text === "string").map((b) => b.text).join("") : "";
-			const body = event.type === "tool/call" ? JSON.stringify({ name: data?.name, callId: data?.callId, arguments: data?.arguments }) : text;
-			// Mark EVERY event, including compaction/replacement, without flattening
-			// arbitrary event metadata, reasoning streams or attachment payloads.
-			return `[event ${event.seq} ${event.type}${event.surfaceOp && event.surfaceOp !== "append" ? " replacement=" + JSON.stringify(event.surfaceOp) : ""}]\n${body || ""}\n\n`;
+			const data = event?.data ?? {};
+			const message = data.message ?? data;
+			const content = Array.isArray(message?.content) ? message.content : [];
+			const textOf = () => content.filter((b) => b?.type === "text" && typeof b.text === "string" && b.text).map((b) => b.text).join("");
+			const clean = (value) => value.toWellFormed().replace(/\u0000/g, "").trim();
+			const brief = (value, limit) => {
+				const oneLine = clean(value).replace(/\s+/g, " ");
+				return oneLine.length > limit ? oneLine.slice(0, limit - 1) + "…" : oneLine;
+			};
+			if (event.type === "user/message") {
+				if (message?.source?.kind !== "user") return "";
+				const text = clean(textOf());
+				return text ? `User: ${text}` : "";
+			}
+			if (event.type === "assistant/message") {
+				if (message?.role !== "assistant" && data?.role !== "assistant") return "";
+				const text = clean(textOf());
+				return text ? `Assistant: ${text}` : "";
+			}
+			if (event.type === "tool/call") {
+				const name = typeof data.name === "string" ? brief(data.name, 80) : "tool";
+				const raw = typeof data.arguments === "string" ? data.arguments : JSON.stringify(data.arguments ?? "");
+				let args = raw;
+				try { const parsed = typeof raw === "string" ? JSON.parse(raw) : raw; if (parsed && typeof parsed === "object") args = Object.entries(parsed).map(([k, v]) => k + "=" + (typeof v === "string" ? v : JSON.stringify(v))).join(" "); } catch { /* keep the recorded argument text */ }
+				return `Tool call · ${name}: ${brief(args || "（无参数记录）", 240)}`;
+			}
+			// Successful raw tool output is mostly UI dumps and file bodies. Keep a
+			// compact record of errors, where the failure reason matters to history.
+			if (event.type === "tool/result" && message?.isError) {
+				const text = brief(textOf(), 320);
+				return text ? `Tool error: ${text}` : "";
+			}
+			return "";
 		}
 		function waitForRead(read, signal) {
 			read.users++;
@@ -378,7 +442,7 @@ window.__ModuleLoader__.load({
 				read.promise.then((v) => finish(resolve, v), (e) => finish(reject, e));
 			});
 		}
-		async function completeContext(sourceId, signal) {
+		async function completeContext(sourceId, signal, onProgress = () => {}) {
 			const connection = ctxRef.current?.get?.("connection");
 			if (!sourceId || !historyRemote?.session?.events || !connection || connection !== historyConnection) throw new Error("完整对话读取服务不可用");
 			if (connection.state?.getSnapshot() !== undefined && connection.state.getSnapshot() !== "connected") { clearHistory(); throw new Error("连接已断开，未读取上下文"); }
@@ -402,16 +466,14 @@ window.__ModuleLoader__.load({
 			if (cut < 0) throw new Error("来源会话没有已记录文本，未发送");
 			for (const [k, entry] of allCache) if (Date.now() - entry.at > ALL_TTL) allCache.delete(k);
 			const cached = allCache.get(key);
-			if (cached) { allCache.delete(key); allCache.set(key, cached); return cached.payload; }
+			if (cached) { allCache.delete(key); allCache.set(key, cached); onProgress({ pages: cached.pages, entries: cached.entries, bytes: cached.bytes }); return cached.payload; }
 			let read = allReads.get(key);
 			if (!read) {
 				if (allReads.size >= 2) throw new Error("完整上下文读取繁忙，请稍后再试");
 				read = { sourceId, abort: new AbortController(), users: 0 };
 				read.promise = (async () => {
 
-					let base = null;
-					for (const entry of allCache.values()) if (entry.sourceId === sourceId && entry.cut < cut && (!base || entry.cut > base.cut)) base = entry;
-					let expected = cut, current = first, size = base?.bytes || 0;
+					let expected = cut, current = first, size = 0, boundary = null, entries = 0, pages = 0;
 					const chunks = [];
 					while (true) {
 						if (read.abort.signal.aborted || historyEpoch !== epoch) throw new Error("完整对话读取已取消");
@@ -422,29 +484,89 @@ window.__ModuleLoader__.load({
 							const record = current.records[i], event = record?.event;
 							if (record?.type !== "event" || !Number.isSafeInteger(event?.seq) || event.seq < 0 || event.seq !== expected || typeof event.type !== "string") throw new Error("完整对话事件序号不连续");
 							expected--;
-							if (!base || event.seq > base.cut) {
-								const text = recordedText(event); size += utf8Size(text);
-								if (size > ALL_LIMIT) throw new Error("全部对话超过 1 MiB 上限；未截断、未发送");
-								parts.push(text);
+							// Anchor to the last completed turn, never to an in-progress
+							// question, streaming draft or running tool call.
+							if (boundary === null) {
+								if (event.type === "turn/end" && event.data?.reason?.kind === "completed") boundary = event.seq;
+								continue;
 							}
+							const text = recordedText(event);
+							if (!text) continue;
+							size += utf8Size(text) + 2; entries++;
+							if (size > ALL_LIMIT) throw new Error("规范化对话超过 8 MiB 整理上限；未发送，原会话不受影响");
+							parts.push(text);
 						}
-						chunks.push(parts.reverse().join(""));
-						if (base && expected <= base.cut) break;
+						if (parts.length) chunks.push(parts.reverse().join("\n\n"));
+						pages++;
+						onProgress({ pages, entries, bytes: size });
 						if (expected === -1) { if (current.hasMore) throw new Error("完整对话分页边界无效"); break; }
 						if (!current.hasMore) throw new Error("完整对话缺少早期记录");
 
 						current = await page({ throughSeq: cut, beforeSeq: expected + 1 }, read.abort.signal);
 					}
-					const transcript = (base?.payload.transcript || "") + chunks.reverse().join("");
-					const payload = { transcript, contextSnapshot: { sessionId: sourceId, throughSeq: cut, complete: true, authorized: true } };
+					if (boundary === null) throw new Error("来源会话还没有已完成的问答，未发送");
+					const transcript = chunks.reverse().join("\n\n");
+					if (!transcript) throw new Error("来源会话没有可用的问答文本，未发送");
+					const payload = { transcript, contextSnapshot: { sessionId: sourceId, throughSeq: boundary, complete: true, authorized: true } };
 					if (historyEpoch !== epoch || read.abort.signal.aborted) throw new Error("完整对话读取已取消");
-					while (allCache.size >= 2 || [...allCache.values()].reduce((n, e) => n + e.bytes, 0) + size > ALL_LIMIT) allCache.delete(allCache.keys().next().value);
-					allCache.set(key, { sourceId, cut, bytes: size, at: Date.now(), payload });
+					while (allCache.size >= 2 || [...allCache.values()].reduce((n, e) => n + e.bytes, 0) + size > ALL_CACHE_MAX) allCache.delete(allCache.keys().next().value);
+					allCache.set(key, { sourceId, cut, bytes: size, at: Date.now(), payload, pages, entries });
 					return payload;
 				})().finally(() => { if (allReads.get(key) === read) allReads.delete(key); });
 				allReads.set(key, read);
 			}
 			const payload = await waitForRead(read, signal); check(); return payload;
+		}
+
+		// Read all completed recorded dialogue, then let the host condense old
+		// history with the same selected model used by the temporary chat. Progress
+		// is shown while the source and the model calls are still only preparation;
+		// no temporary child exists until a successful open consumes the result.
+		async function prepareAllContext(sourceId, question, modelFields, signal, onStatus = () => {}) {
+			const connection = ctxRef.current?.get?.("connection");
+			let jobId = null, handedOff = false, cancelRequested = false;
+			const cancelJob = () => { if (jobId && !cancelRequested) { cancelRequested = true; rpc("compactCancel", { jobId }, connection).catch(() => {}); } };
+			const untilAborted = (pending) => {
+				if (!signal) return pending;
+				if (signal.aborted) { Promise.resolve(pending).catch(() => {}); return Promise.reject(new Error("整理全部对话已取消")); }
+				return new Promise((resolve, reject) => {
+					const finish = (method, value) => { if (!settled) { settled = true; signal.removeEventListener("abort", cancel); method(value); } };
+					let settled = false;
+					const cancel = () => finish(reject, new Error("整理全部对话已取消"));
+					signal.addEventListener("abort", cancel, { once: true });
+					Promise.resolve(pending).then(value => finish(resolve, value), error => finish(reject, error));
+				});
+			};
+			signal?.addEventListener("abort", cancelJob, { once: true });
+			let starting = null;
+			try {
+				onStatus("正在读取主对话的已完成问答…");
+				const source = await completeContext(sourceId, signal, ({ pages, entries }) => onStatus(`正在读取主对话：${pages} 页，${entries} 段有效记录`));
+				if (signal?.aborted) throw new Error("整理全部对话已取消");
+				starting = rpc("compactStart", { parentSessionId: sourceId, question: question || "请看图片。", ...modelFields, ...source }, connection);
+				const started = await untilAborted(starting);
+				jobId = started.jobId;
+				if (signal?.aborted) { cancelJob(); throw new Error("整理全部对话已取消"); }
+				while (true) {
+					const state = await untilAborted(rpc("compactPoll", { jobId }, connection));
+					if (signal?.aborted) throw new Error("整理全部对话已取消");
+					if (state.status === "ready") { handedOff = true; return { contextPrepared: jobId, stats: state.stats }; }
+					if (state.status === "failed") throw new Error(state.error || "整理全部对话失败");
+					onStatus(`正在整理全部对话：${state.label || "准备中"} ${typeof state.percent === "number" ? state.percent + "%" : ""}`.trim());
+					await new Promise((resolve, reject) => {
+						const timer = setTimeout(() => { signal?.removeEventListener("abort", abort); resolve(); }, 400);
+						const abort = () => { clearTimeout(timer); reject(new Error("整理全部对话已取消")); };
+						if (signal?.aborted) abort(); else signal?.addEventListener("abort", abort, { once: true });
+					});
+				}
+			} finally {
+				signal?.removeEventListener("abort", cancelJob);
+				if (!handedOff) {
+					if (jobId) cancelJob();
+					// If cancellation raced the start response, release the lease when it arrives.
+					else if (starting) starting.then(value => { if (value?.jobId) rpc("compactCancel", { jobId: value.jobId }, connection).catch(() => {}); }, () => {});
+				}
+			}
 		}
 
 		// Search only committed user/assistant text from the bound source.
@@ -1204,9 +1326,10 @@ window.__ModuleLoader__.load({
 		}
 		const sourceTemp = (originId) => [...controllers.values()].sort((a, b) => b.focusOrder - a.focusOrder).find((c) => c.store.state.originId === (originId || null) && c.store.state.phase !== "closing");
 		const surfaceTemp = (mode, originId) => [...controllers.values()].find((c) => c.store.state.presentation === mode && (originId === undefined || c.store.state.originId === originId));
-		// Native surfaces have one seat; displaced chats become visible windows.
+		const sidebarTemp = (right, sourceId, tabId) => [...controllers.values()].find((c) => c.store.state.presentation === "sidebar" && c.store.state.originId === sourceId && c.sidebarTab?.right === right && c.sidebarTab.tabId === tabId);
+		// Dock/global have one seat. Native sidebar tabs are independent seats.
 		function reserveSurface(controller, mode) {
-			for (const c of controllers.values()) if (c !== controller && c.store.state.presentation === mode && mode !== "overlay" && (mode !== "dock" || c.store.state.originId === controller.store.state.originId)) { c.stopFullscreenWatch?.(); c.store.patch({ presentation: "overlay" }); }
+			for (const c of controllers.values()) if (mode !== "sidebar" && c !== controller && c.store.state.presentation === mode && mode !== "overlay" && (mode !== "dock" || c.store.state.originId === controller.store.state.originId)) { c.stopFullscreenWatch?.(); c.store.patch({ presentation: "overlay" }); }
 			focusTemp(controller.id);
 		}
 		function removeTemp(id) {
@@ -1223,14 +1346,15 @@ window.__ModuleLoader__.load({
 		// layout. Retirement is fenced from the resource-owning native close hook.
 		const retiredTabs = new Map(), removingTabs = new Set();
 		const tabToken = (sourceId, tabId) => JSON.stringify([sourceId, tabId]);
-		function captureSidebarTab(controller) {
-			const right = sidebar, sourceId = controller.store.state.originId;
-			if (right?.mounted?.getSnapshot() !== sourceId) return controller.sidebarTab;
+		function captureSidebarTab(controller, existing) {
+			const right = sidebar, sourceId = controller.store.state.originId, bound = controller.sidebarTab;
+			if (bound?.right === right) return bound;
+			if (right?.mounted?.getSnapshot() !== sourceId) return undefined;
 			const tab = right.active?.();
-
-			if (tab?.kind === "btw-temp" && typeof tab.id === "string") controller.sidebarTab = { right, sourceId, tabId: tab.id };
+			if (tab?.kind !== "btw-temp" || typeof tab.id !== "string" || existing?.has(tab.id)) return undefined;
+			if ([...controllers.values()].some(c => c !== controller && c.sidebarTab?.right === right && c.sidebarTab.sourceId === sourceId && c.sidebarTab.tabId === tab.id)) return undefined;
+			controller.sidebarTab = { right, sourceId, tabId: tab.id };
 			return controller.sidebarTab;
-
 		}
 		function closeRetiredTab(record) {
 			const { right, sourceId, tabId } = record, token = tabToken(sourceId, tabId);
@@ -1246,10 +1370,9 @@ window.__ModuleLoader__.load({
 			} finally { removingTabs.delete(token); }
 		}
 		function retireSidebarTab(controller) {
-			const record = controller.sidebarTab || (controller.store.state.presentation === "sidebar" ? captureSidebarTab(controller) : null);
+			const record = controller.sidebarTab;
 			if (!record) return;
-			// The same native page may already belong to its successor.
-			if ([...controllers.values()].some(c => c !== controller && c.store.state.presentation === "sidebar" && c.store.state.originId === record.sourceId)) { controller.sidebarTab = null; return; }
+			if ([...controllers.values()].some(c => c !== controller && c.sidebarTab?.right === record.right && c.sidebarTab.sourceId === record.sourceId && c.sidebarTab.tabId === record.tabId)) { controller.sidebarTab = null; return; }
 			retiredTabs.set(tabToken(record.sourceId, record.tabId), record);
 			closeRetiredTab(record);
 			controller.sidebarTab = null;
@@ -1260,12 +1383,14 @@ window.__ModuleLoader__.load({
 			const sourceId = sidebar.mounted?.getSnapshot();
 			const active = sidebar.active?.();
 			const records = Array.isArray(inventory) ? inventory : active?.kind === "btw-temp" && sourceId ? [{ sessionId: sourceId, tabId: active.id, kind: active.kind }] : [];
-			for (const tab of records) if (tab.kind === "btw-temp" && !surfaceTemp("sidebar", tab.sessionId)) {
+			for (const tab of records) if (tab.kind === "btw-temp" && !sidebarTemp(sidebar, tab.sessionId, tab.tabId)) {
+				const opening = [...controllers.values()].some(c => c.sidebarOpening === sidebar && c.store.state.originId === tab.sessionId);
+				if (opening) continue;
 				const record = { right: sidebar, sourceId: tab.sessionId, tabId: tab.tabId };
 				retiredTabs.set(tabToken(record.sourceId, record.tabId), record);
 			}
 			for (const record of retiredTabs.values()) {
-				if (surfaceTemp("sidebar", record.sourceId)) continue;
+				if (sidebarTemp(sidebar, record.sourceId, record.tabId)) continue;
 				try { closeRetiredTab(record); } catch { /* next mounted/body commit can retry; no resource is recreated */ }
 			}
 		}
@@ -1285,13 +1410,12 @@ window.__ModuleLoader__.load({
 			presentTemp(controller, presentation);
 			return controller;
 		}
-		function openAsk(cwd, originId, draft = "", transcript = "", presentation) {
+		function openAsk(cwd, originId, draft = "", transcript = "", presentation, forceNew = false) {
 			if (unloading) return null;
-			if (!ui) { queueEntry(cwd, originId, presentation, draft, transcript); return null; }
-			// All three entries resume the same chat and keep its current seat.
-			// The entry's default position only applies to a new chat.
+			if (!ui) { queueEntry(cwd, originId, presentation, draft, transcript, forceNew); return null; }
+			// Ordinary entries resume the latest chat; submitted /btw is always new.
 			const dock = surfaceTemp("dock", originId);
-			let controller = dock && dock.store.state.phase !== "closing" ? dock : sourceTemp(originId);
+			let controller = forceNew ? null : dock && dock.store.state.phase !== "closing" ? dock : sourceTemp(originId);
 			if (!controller) {
 				controller = openTemp(cwd, originId, presentation);
 				const p = prefs.state;
@@ -1300,7 +1424,9 @@ window.__ModuleLoader__.load({
 				const s = controller.store.state;
 				const mode = s.presentation === "hidden" ? s.resumePresentation || "dock" : s.presentation;
 				if (mode === "sidebar" && s.presentation === mode && controller.fullscreenReturn && controller.sidebarTab) {
-					sidebar?.focus?.(controller.sidebarTab.tabId);
+					// focus() targets the mounted Session's surface: skip it while another
+					// Session is on screen (its tab ids are a separate sequence).
+					if (sidebar?.mounted?.getSnapshot() === s.originId) sidebar.focus?.(controller.sidebarTab.tabId);
 					focusTemp(controller.id);
 				} else if (mode === "sidebar" || s.presentation === "hidden") presentTemp(controller, mode);
 				else focusTemp(controller.id);
@@ -1433,10 +1559,38 @@ window.__ModuleLoader__.load({
 				else showPage(controller);
 			}
 			else if (mode === "sidebar" && sidebar && controller.store.state.originId) {
+				// The host mounts the rightbar session only after its layout track is opened.
+				// On a cold `/btw` launch, opening the track first prevents a permanently
+				// undefined `sidebar.mounted` and lets the native tab controller attach.
+				try { globalLayout?.openRightbar?.(true, false, true); } catch { /* optional host surface */ }
 				const mounted = sidebar.mounted;
+				// A cold rightbar has no adopted session store yet. Retain the source
+				// explicitly so the host creates that store before openTabIn runs.
+				if (typeof sidebar.retain === "function" && !controller.sidebarRetainRelease && !controller.sidebarRetainAbort) {
+					const retainAbort = new AbortController();
+					controller.sidebarRetainAbort = retainAbort;
+					void Promise.resolve(sidebar.retain(controller.store.state.originId, retainAbort.signal)).then(release => {
+						controller.sidebarRetainAbort = null;
+						if (!controllers.has(controller.id) || ["closing", "idle"].includes(controller.store.state.phase)) {
+							try { release?.(); } catch { /* already released */ }
+							return;
+						}
+						controller.sidebarRetainRelease = release;
+						restore();
+					}).catch(() => { controller.sidebarRetainAbort = null; });
+				}
 				const restore = () => {
 					const source = mounted?.getSnapshot();
-					if (source === undefined) return;
+					if (source === undefined) {
+						if (typeof sidebar.retain === "function" && !controller.sidebarRetainRelease) return;
+						// `openRightbar` renders the host surface asynchronously.  On
+						// rc.1 the session store can already be adopted before `mounted`
+						// publishes, so let the controller use openTabIn during that gap.
+						if (typeof sidebar.openTabIn === "function") {
+							try { controller.showSidebar(); } catch { /* retry after adoption */ }
+						}
+						return;
+					}
 					controller.cancelPresentation?.();
 					if (!controllers.has(controller.id) || ["closing", "idle"].includes(controller.store.state.phase)) return;
 					if (source === controller.store.state.originId) controller.showSidebar();
@@ -1444,11 +1598,20 @@ window.__ModuleLoader__.load({
 				if (mounted?.getSnapshot() === controller.store.state.originId) controller.showSidebar();
 				else {
 					controller.showOverlay(clampGeometry(controller.store.state));
-					if (mounted?.getSnapshot() === undefined && mounted?.subscribe) {
-						const dispose = mounted.subscribe(restore);
-						controller.cancelPresentation = () => { dispose(); controller.cancelPresentation = null; };
+					const disposers = [];
+					if (mounted?.getSnapshot() === undefined && mounted?.subscribe) disposers.push(mounted.subscribe(restore));
+					if (sidebar.openTabs?.subscribe) disposers.push(sidebar.openTabs.subscribe(restore));
+					let attempts = 0;
+					const timer = setInterval(() => {
 						restore();
-					}
+						if (controller.sidebarTab || ++attempts > 40) clearInterval(timer);
+					}, 25);
+					controller.cancelPresentation = () => {
+						disposers.forEach(dispose => { try { dispose(); } catch { /* already released */ } });
+						clearInterval(timer);
+						controller.cancelPresentation = null;
+					};
+					restore();
 				}
 			} else controller.showOverlay(clampGeometry(controller.store.state));
 			focusTemp(controller.id);
@@ -1464,10 +1627,10 @@ window.__ModuleLoader__.load({
 			const p = prefs.use(), intent = dockIntent.use(), ns = nativeState.use();
 			tempRegistry.use(); uiState.use();
 			const lifecycle = props.useSession !== undefined ? props.useSession((x) => x) : null;
-			const nodes = props.useChat ? props.useChat((x) => x.legacy?.nodes) : props.useConversation?.((x) => x.views.get("chat")?.legacy?.nodes);
-			const snapshotRef = useRef(null);
-			if (!snapshotRef.current || snapshotRef.current.sourceId !== props.sessionId || snapshotRef.current.nodes !== nodes) snapshotRef.current = { sourceId: props.sessionId, nodes, text: transcriptOf({ nodes }) };
-			const transcript = snapshotRef.current.text;
+			// Subscribe to the native ChatSnapshot, not the removed 0.3 legacy field.
+			// transcriptOf returns a string, so streaming chunks that do not change the
+			// last completed answer keep the same selection and do not re-render here.
+			const transcript = props.useChat ? props.useChat((x) => transcriptOf(x)) : props.useConversation ? props.useConversation((x) => transcriptOf(x?.views?.get?.("chat") ?? x)) : "";
 			const sourceCwd = props.useSessions?.((x) => x.byId[props.sessionId]?.cwd);
 			const armed = useRef(true);
 			useEffect(() => () => { if (props.sessionId) clearHistory(props.sessionId); }, [props.sessionId]);
@@ -1518,13 +1681,13 @@ window.__ModuleLoader__.load({
 				if (props.sessionId === ns.id || nativeCleanup.has(props.sessionId) || (nativeIntent &&
 					nativeServices?.sessions.retainInfo(props.sessionId).getSnapshot()?.retainedBy?.mainView > 0)) return;
 				props.inputActions.setDraft("");
-				requestAsk(props.sessionId, draftText.replace(/^\/btw\s*/, ""), p.slashPresentation);
+				requestAsk(props.sessionId, draftText.replace(/^\/btw\s*/, ""), p.slashPresentation, true);
 			}, [draftText, handoff, props.inputActions, p.enableSlash, ns.id, props.sessionId]);
 			useEffect(() => {
 				if (!intent.requested || intent.sourceId && intent.sourceId !== props.sessionId || lifecycle?.removed || unloading) return;
-				const { draft, presentation } = intent;
-				dockIntent.patch({ requested: false, sourceId: null, draft: "" });
-				openAsk(sourceCwd, props.sessionId, draft, transcript, presentation);
+				const { draft, presentation, forceNew } = intent;
+				dockIntent.patch({ requested: false, sourceId: null, draft: "", forceNew: false });
+				openAsk(sourceCwd, props.sessionId, draft, transcript, presentation, forceNew);
 			}, [intent.requested, intent.sourceId, intent.draft, intent.presentation, props.sessionId, lifecycle?.removed]);
 			if (unloading) return null;
 			const controller = surfaceTemp("dock", props.sessionId);
@@ -1669,7 +1832,7 @@ window.__ModuleLoader__.load({
 		function BtwSidebarBody(props) {
 			tempRegistry.use();
 			const info = typeof props.useTabInfo === "function" ? props.useTabInfo() : null;
-			const controller = surfaceTemp("sidebar", props.btwSessionId);
+			const controller = typeof info?.tab?.id === "string" ? sidebarTemp(sidebar, props.btwSessionId, info.tab.id) : null;
 			useEffect(() => { sweepSidebarTabs(); }, [props.btwSessionId, tempRegistry.state.revision]);
 			useEffect(() => { if (info) observeSidebarInfo(controller, props.btwSessionId, info); }, [controller, props.btwSessionId, info]);
 			return controller ? h(BtwTempOverlay, { inline: true, controllerId: controller.id, alignSourceComposer: !!info && !info.sidebar?.fullscreen && !info.panel?.isFloating, renderFactorySlot: props.renderFactorySlot }) : null;
@@ -1682,9 +1845,47 @@ window.__ModuleLoader__.load({
 			settingsErrors.patch({ error: "" });
 		}
 		function saveSetting(key, value) {
-			const snap = settingsScope?.getSnapshot();
-			if (!settingsScope || snap?.status !== "ready" || snap.writable === false) return;
-			Promise.resolve().then(() => settingsScope.set(key, value)).then(settingSaved).catch((e) => settingsErrors.patch({ error: msg(e) }));
+			const scope = settingsScope;
+			const snap = scope?.getSnapshot();
+			if (!scope || snap?.status !== "ready" || snap.writable === false) return;
+			const epoch = settingsEpoch;
+			const seq = ++settingSeq;
+			// Optimistic first: the controlled input flips in this frame, so CSS
+			// transitions start immediately instead of waiting for the host round-trip.
+			pendingSettings.set(key, { seq, value });
+			prefs.patch({ [key]: value });
+			settingsErrors.patch({ error: "" });
+			// Serialize writes per key; rapid clicks persist in click order and only
+			// the latest sequence owns completion/rollback state.
+			const previous = settingQueues.get(key);
+			const task = (previous ? previous.catch(() => undefined) : Promise.resolve())
+				.then(() => {
+					if (epoch !== settingsEpoch || settingsScope !== scope) return undefined;
+					return scope.set(key, value);
+				})
+				.then((result) => {
+					if (epoch !== settingsEpoch || settingsScope !== scope) return;
+					if (pendingSettings.get(key)?.seq !== seq) return;
+					if (result === false) {
+						pendingSettings.delete(key);
+						projectSettings();
+						settingsErrors.patch({ error: "设置未保存，请重试" });
+						return;
+					}
+					pendingSettings.delete(key);
+					settingsErrors.patch({ error: "" });
+					projectSettings();
+				}, (error) => {
+					if (epoch !== settingsEpoch || settingsScope !== scope) return;
+					if (pendingSettings.get(key)?.seq !== seq) return;
+					pendingSettings.delete(key);
+					projectSettings();
+					settingsErrors.patch({ error: msg(error) });
+				})
+				.finally(() => {
+					if (settingQueues.get(key) === task) settingQueues.delete(key);
+				});
+			settingQueues.set(key, task);
 		}
 		function saveModel(prefix, value) {
 			const choice = parseModel(value);
@@ -1795,12 +1996,12 @@ window.__ModuleLoader__.load({
 				error ? h("button", { type: "button", onClick: () => { void loadUI(true); } }, "重试") : null,
 				cancel ? h("button", { type: "button", onClick: cancel, "aria-label": "取消加载 btw" }, "取消") : null);
 		}
-		function queueEntry(cwd, originId, presentation, draft = "", transcript = "") {
+		function queueEntry(cwd, originId, presentation, draft = "", transcript = "", forceNew = false) {
 			if (unloading) return;
 			const key = originId ?? null;
 			const prior = pendingEntries.get(key);
 			pendingEntries.set(key, prior ? { ...prior, cwd: prior.cwd ?? cwd, transcript: prior.transcript || transcript,
-				draft: prior.draft && draft ? prior.draft + "\n" + draft : prior.draft || draft } : { cwd, originId, presentation, draft, transcript });
+				draft: prior.draft && draft ? prior.draft + "\n" + draft : prior.draft || draft, forceNew: prior.forceNew || forceNew } : { cwd, originId, presentation, draft, transcript, forceNew });
 			changedTemp();
 			void loadUI();
 		}
@@ -1821,16 +2022,16 @@ window.__ModuleLoader__.load({
 				const geometry = g.createGeometry({ h, window, remember: () => prefs.state.tempRememberPosition });
 				({ geometryKey, geometryBounds, clampGeometry, savedGeometry, persistGeometry } = geometry);
 				const messageView = m.createMessageRenderer({ h, React, MarkdownText: v.MarkdownText, DisclosureRow: v.DisclosureRow, ThinkIcon: v.ThinkIcon, TextShimmer: v.TextShimmer });
-				createTempController = c.createControllerFactory({ createStore, emptyTemp, changedTemp, controllers, focusTemp, surfaceTemp, reserveSurface, removeTemp, prefs, catalog, geometryKey, savedGeometry, getWindowPinned, modelValue, parseModel, resolveModelMode, completeContext, searchContext, ctxRef, rpc, msg, POLL_MS, getSidebar, getComposerBridge, getOriginSnapshot, isUnloading, captureSidebarTab, retireSidebarTab, hideSoleSidebarTab });
+				createTempController = c.createControllerFactory({ createStore, emptyTemp, changedTemp, controllers, focusTemp, surfaceTemp, reserveSurface, removeTemp, prefs, catalog, geometryKey, savedGeometry, getWindowPinned, modelValue, parseModel, resolveModelMode, completeContext, prepareAllContext, searchContext, ctxRef, rpc, msg, POLL_MS, getSidebar, getComposerBridge, getOriginSnapshot, isUnloading, captureSidebarTab, retireSidebarTab, hideSoleSidebarTab });
 				ui = v.createViews({ React, geometry, messageView, modelKey, modelValue, parseModel, catalog, loadModels, loadModelOptions, speech, minimizeTemp, getSidebar, getLayout, getComposerBridge, controllers, tempRegistry, focusTemp, updateGeometry, setWindowPinned, openTemp, presentTemp, registerEscapeSurface });
 				injectCss(v.CSS, CSS_ID + "/views");
 				loadModels();
 				uiState.patch({ status: "ready", error: "" });
 				const entries = [...pendingEntries.values()];
 				pendingEntries.clear();
-				for (const { cwd, originId, presentation, draft, transcript } of entries) {
+				for (const { cwd, originId, presentation, draft, transcript, forceNew } of entries) {
 					if (presentation === "global") resumeTemp(cwd, originId, presentation);
-					else openAsk(cwd, originId, draft, transcript, presentation);
+					else openAsk(cwd, originId, draft, transcript, presentation, forceNew);
 				}
 				return ui;
 			}).catch((e) => {
@@ -1860,11 +2061,18 @@ window.__ModuleLoader__.load({
 				try {
 					const scope = forms?.get("better-experience");
 					if (!scope) return () => {};
+					resetSettingWrites();
 					settingsScope = scope;
 					const unsubscribe = scope.subscribe(projectSettings);
 					projectSettings();
-					return () => { if (settingsScope === scope) settingsScope = null; unsubscribe?.(); };
-				} catch { settingsScope = null; return () => {}; }
+					return () => {
+						if (settingsScope === scope) {
+							settingsScope = null;
+							resetSettingWrites();
+						}
+						unsubscribe?.();
+					};
+				} catch { settingsScope = null; resetSettingWrites(); return () => {}; }
 			};
 			try {
 				if (typeof ctx.inject === "function") fibers.push(ctx.inject(["configForms"], (scope) => bindSettings(scope.configForms)));
@@ -1897,12 +2105,12 @@ window.__ModuleLoader__.load({
 				try { fibers.push(ctx.inject(["sidebarRight", "sidebarRightTabs"], (scope) => {
 					const right = scope.sidebarRight;
 					sidebar = right;
-					const type = scope.sidebarRightTabs.register({ id: TAB_ID, kind: "btw-temp", title: () => "btw" });
+					const type = scope.sidebarRightTabs.register({ id: TAB_ID, kind: "btw-temp", title: () => "侧边栏对话", multiple: true });
 					// Explicit native tab close is a resource close, not a body unmount.
 					const closeHandler = right.registerCloseHandler?.("btw-temp", (sessionId, tab) => {
 						if (tab && removingTabs.has(tabToken(sessionId, tab.id))) return;
-						const controller = surfaceTemp("sidebar", sessionId);
-						if (!controller || controller.store.state.phase === "closing" || tab && controller.sidebarTab && controller.sidebarTab.tabId !== tab.id) return;
+						const controller = typeof tab?.id === "string" ? sidebarTemp(right, sessionId, tab.id) : [...controllers.values()].find(c => c.store.state.presentation === "sidebar" && c.store.state.originId === sessionId);
+						if (!controller || controller.store.state.phase === "closing") return;
 						// DSH invokes this handler before committing the native tab removal.
 						// Recheck after the commit; a new tab or a session switch wins.
 						if (tab && soleBtwTab(sidebarPages(right, sessionId), tab.id)) {
@@ -1976,9 +2184,20 @@ window.__ModuleLoader__.load({
 				for (const fiber of fibers) {
 					try { const p = typeof fiber.dispose === "function" ? fiber.dispose() : fiber(); if (p !== undefined && typeof p.catch === "function") p.catch(() => {}); } catch { /* ignore */ }
 				}
-				settingsScope = null; composerBridge = null; originSnapshot = null; sidebar = null; globalLayout = null; ctxRef.current = null;
+				settingsScope = null; resetSettingWrites(); composerBridge = null; originSnapshot = null; sidebar = null; globalLayout = null; ctxRef.current = null;
 			});
 		}
-		return { inject: ["slots"], apply };
+		return {
+			inject: ["slots"],
+			apply,
+			transcriptOf,
+			// Deterministic host-boundary tests: never used by the UI or host RPC.
+			allContextTest: {
+				attach(connection, remote) { ctxRef.current = { get: (name) => name === "connection" ? connection : undefined }; historyConnection = connection; historyRemote = { session: { events: remote } }; },
+				read: completeContext, prepare: prepareAllContext, clearHistory,
+				detach() { ctxRef.current = null; historyConnection = null; historyRemote = null; clearHistory(); },
+			},
+			settings: { prefs, settingsErrors, pendingSettings, settingQueues, saveSetting, projectSettings },
+		};
 	},
 });
