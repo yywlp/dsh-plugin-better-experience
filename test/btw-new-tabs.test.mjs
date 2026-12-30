@@ -46,6 +46,11 @@ function createSidebar(sourceId = SOURCE) {
       activeId = tab.tabId;
       for (const fn of [...openSubscribers]) fn(); // deliberately synchronous, like a store commit can be
     },
+    openTabIn(sessionId, kind) {
+      assert.equal(sessionId, sourceId);
+      this.openTab(kind);
+      return activeId;
+    },
     openContent(kind, _content, options = {}) {
       assert.equal(kind, 'btw-temp');
       assert.equal(options.destination, 'sidebar');

@@ -65,10 +65,10 @@ window.__ModuleLoader__.load({
 							// openTab path allocates a fresh content address for every
 							// controller. Keep this path for rc.1's sidebar navigation
 							// transaction, where openContent does not mount btw pages.
-							if (mountedId === sourceId) sidebar.openTab("btw-temp");
-							else if (!controller.sidebarOpenRequested) {
+							if (!controller.sidebarOpenRequested) {
 								controller.sidebarOpenRequested = true;
-								sidebar.openTabIn(sourceId, "btw-temp");
+								const opened = sidebar.openTabIn(sourceId, "btw-temp");
+								if (typeof opened === "string") record = controller.sidebarTab = { right: sidebar, sourceId, tabId: opened };
 							}
 							record = captureSidebarTab(controller, existing);
 							if (!record) {
@@ -80,8 +80,7 @@ window.__ModuleLoader__.load({
 								// openTabIn commits through the adopted host store. Its
 								// inventory can publish one turn after the action. Keep the
 								// controller pending and let openTabs.subscribe retry capture.
-								if (mountedId !== sourceId) return;
-								throw new Error("侧栏会话尚未挂载");
+								return;
 							}
 							controller.sidebarOpenRequested = false;
 							if (mountedId !== sourceId) {

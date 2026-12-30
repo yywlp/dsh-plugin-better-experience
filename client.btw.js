@@ -19,11 +19,11 @@
  * Keep these SHA-256 stamps current when changing a sibling so browsers cannot
  * reuse an immutable older chunk after a host restart. The test suite verifies
  * every stamp against the corresponding file.
- * client.controllers.js: 9d5394b14fbacc0cfd29e873579e94ecbb8a584e331c6367e4cdb7aafad95a63
+ * client.controllers.js: bda1ff5af292881d8919813a070a053df703ccaf82537834d2d15643e60c3a59
  * client.geometry.js: 61cdc589ebdced5e5e64ae119593771921e17c719499fd518ce381179b7f27d7
  * client.messages.js: 5f090a74b6e8bf1ca24120dd42f6ec87ca02ba857e0e0c7f939b2e102b89c268
- * client.settings.js: 332dff1ee8dd0bd730caa251175de992218fc0b4ae310dac7518e387dd1a062a
- * client.views.js: 74545faee346a19108c4ceb4826f6a0fc295b081f56322cc2482759900197649
+ * client.settings.js: e087d55bb4ee1f9c633bf9b51346393f6562d473291960adacb224c08fa6fbeb
+ * client.views.js: 4ab88cb28f45c06922698c7050ec0a3590c7ec821da7ed8e65b1bfbf701e7e5e
  */
 window.__ModuleLoader__.load({
 	id: "dsh-plugin-better-experience",

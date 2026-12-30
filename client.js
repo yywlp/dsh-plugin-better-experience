@@ -249,7 +249,7 @@ window.__ModuleLoader__.load({
       .dsh-be-effort-tick[data-passed="true"] { display: none; }
       .dsh-be-effort-thumb {
         position: absolute; top: 50%; z-index: 2; width: 28px; height: 28px; aspect-ratio: 1 / 1; margin: -14px 0 0 -14px;
-        box-sizing: border-box; border: 0; border-radius: 50%; background: #ffffff;
+        box-sizing: border-box; border: 0; border-radius: 50% !important; corner-shape: round; background: #ffffff;
         box-shadow: 0 2px 6px rgba(0, 0, 0, .32), 0 0 0 .5px rgba(0, 0, 0, .1);
         transition: left 180ms cubic-bezier(.22, 1, .36, 1), transform 120ms ease, box-shadow 120ms ease;
       }
