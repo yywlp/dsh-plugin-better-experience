@@ -1,9 +1,22 @@
 /** Per-chat resource owner: pinned connection, generation/close barrier, serial polls. */
 window.__ModuleLoader__.load({
-	id: "dsh-plugin-better-experience",
+	id: "@local/better-experience",
 	chunk: "client.controllers.js",
 	factory: () => {
 		function createControllerFactory({ createStore, emptyTemp, changedTemp, controllers, focusTemp, surfaceTemp, reserveSurface, removeTemp, prefs, catalog, geometryKey, savedGeometry, getWindowPinned = () => prefs.state.tempWindowPinned ?? false, modelValue, parseModel, resolveModelMode, completeContext, prepareAllContext, searchContext, ctxRef, rpc, msg, POLL_MS, getSidebar, getComposerBridge, getOriginSnapshot, isUnloading, captureSidebarTab, retireSidebarTab, hideSoleSidebarTab }) {
+			function normalizeProgress(value) {
+				if (!value || typeof value !== "object") return null;
+				const counts = Array.isArray(value.counts) ? value.counts
+					.filter((item) => item && typeof item.kind === "string" && typeof item.count === "number" && item.count > 0)
+					.map(({ kind, count }) => ({ kind, count })) : [];
+				return {
+					startedAt: Number.isFinite(value.startedAt) ? value.startedAt : null,
+					counts,
+					running: typeof value.running === "string" && value.running ? value.running : null,
+					preparing: value.preparing === true,
+					detail: typeof value.detail === "string" ? value.detail : "",
+				};
+			}
 			function createTempController(id) {
 				const temp = createStore(emptyTemp(), changedTemp);
 				let generation = 0, openingAttempt = null, closingTemp = null;
@@ -145,7 +158,7 @@ window.__ModuleLoader__.load({
 					reasoningSeq = 0;
 					const p = prefs.state;
 					const key = originId && !cwd ? "" : geometryKey(cwd);
-					temp.patch({ ...savedGeometry(key), pinned: getWindowPinned(), geometryKey: key, phase: "configuring", error: null, messages: [], sessionId: null, cwd: cwd || null, seq: 0, originId: typeof originId === "string" ? originId : null, presentation, draft: "", selecting: false, selected: [], insertionError: "", insertionNotice: "", contextMode: originId ? p.tempContextMode : "none", modelChoice: modelValue(p.tempModelMode, p.tempProvider, p.tempModel), transcript: originSnapshot && originSnapshot.sessionId === originId ? originSnapshot.text : "" });
+					temp.patch({ ...savedGeometry(key), pinned: getWindowPinned(), geometryKey: key, phase: "configuring", error: null, messages: [], sessionId: null, cwd: cwd || null, seq: 0, originId: typeof originId === "string" ? originId : null, presentation, draft: "", selecting: false, selected: [], insertionError: "", insertionNotice: "", progress: null, contextMode: originId ? p.tempContextMode : "none", modelChoice: modelValue(p.tempModelMode, p.tempProvider, p.tempModel), transcript: originSnapshot && originSnapshot.sessionId === originId ? originSnapshot.text : "" });
 				}
 
 				function beginTemp(text, images = []) {
@@ -186,11 +199,12 @@ window.__ModuleLoader__.load({
 					}).catch((e) => { if (generation === requestGeneration) temp.patch({ phase: "configuring", insertionError: msg(e), insertionNotice: "" }); });
 				}
 
-				function appendAgentText(delta, reasoning, live, hasLive, retries) {
+				function appendAgentText(delta, reasoningBlocks, live, hasLive, retries) {
 					const messages = temp.state.messages.slice();
 					const last = messages[messages.length - 1];
 					const current = last !== undefined && last.role === "agent" && last.streaming ? last : null;
-					if (!current && !delta && !reasoning && !live?.text && !retries?.length) return;
+					const added = Array.isArray(reasoningBlocks) ? reasoningBlocks.filter((text) => typeof text === "string" && text) : [];
+					if (!current && !delta && !added.length && !live?.text && !retries?.length) return;
 					// Retry previews arrive as whole past attempts from the host; live
 					// snapshots always replace, never concatenate. Both stay out of the
 					// committed reasoning and answer text.
@@ -199,18 +213,19 @@ window.__ModuleLoader__.load({
 						const merged = attempts.slice(), known = new Set(merged.map((a) => a.attemptId));
 						for (const item of retries) {
 							if (!item || typeof item.attemptId !== "string" || typeof item.text !== "string" || !item.text || known.has(item.attemptId)) continue;
-							known.add(item.attemptId); merged.push({ attemptId: item.attemptId, text: item.text.slice(0, 4000).toWellFormed() });
+							known.add(item.attemptId); merged.push({ attemptId: item.attemptId, text: item.text.toWellFormed() });
 						}
 						attempts = merged.slice(-8);
 					}
 					const liveChanged = hasLive && (!current || (live === null
 						? (current.liveAttemptId ?? null) !== null || (current.liveReasoning || "") !== "" || !!current.liveReasoningRunning
 						: current.liveAttemptId !== live.attemptId || (current.liveReasoning || "") !== (live.text || "") || !!current.liveReasoningRunning !== !!live.running));
-					if (current && !delta && !reasoning && !liveChanged
+					if (current && !delta && !added.length && !liveChanged
 						&& attempts.length === (current.reasoningAttempts?.length ?? 0)
 						&& attempts.every((item, i) => item === current.reasoningAttempts[i])) return;
-					const next = { ...(current || { role: "agent", text: "", reasoning: "", streaming: true }),
-						text: (current?.text || "") + delta, reasoning: (current?.reasoning || "") + reasoning };
+					const blocks = added.length ? (Array.isArray(current?.reasoningBlocks) ? current.reasoningBlocks : []).concat(added) : (Array.isArray(current?.reasoningBlocks) ? current.reasoningBlocks : []);
+					const next = { ...(current || { role: "agent", text: "", reasoningBlocks: [], streaming: true }),
+						text: (current?.text || "") + delta, reasoningBlocks: blocks };
 					if (attempts.length) next.reasoningAttempts = attempts;
 					if (hasLive) {
 						next.liveReasoning = live?.text || "";
@@ -265,21 +280,31 @@ window.__ModuleLoader__.load({
 						const poll = (final = false) => rpc("poll", { sessionId, fromSeq, fromReasoningSeq: reasoningSeq, includeLiveReasoning: true }, connection).then((r) => {
 							if (!current() || (settled && !final)) return;
 							if (!Number.isSafeInteger(r.lastSeq) || r.lastSeq < fromSeq) throw new Error("回复游标无效");
-							let delta = "", reasoning = "";
+							let delta = "", reasoningBlocks = [];
 							if (r.lastSeq > fromSeq) {
 								fromSeq = r.lastSeq;
 								temp.patch({ seq: fromSeq });
 								if (typeof r.text === "string") delta = r.text;
 							}
 							// Older hosts omit both fields. Never advance on a malformed pair.
-							if (Number.isSafeInteger(r.reasoningLastSeq) && r.reasoningLastSeq > reasoningSeq && typeof r.reasoning === "string") {
-								reasoningSeq = r.reasoningLastSeq;
-								reasoning = r.reasoning;
+							if (Number.isSafeInteger(r.reasoningLastSeq) && r.reasoningLastSeq > reasoningSeq) {
+								if (Array.isArray(r.reasoningBlocks)) {
+									reasoningSeq = r.reasoningLastSeq;
+									reasoningBlocks = r.reasoningBlocks.filter((text) => typeof text === "string" && text);
+								} else if (typeof r.reasoning === "string") {
+									reasoningSeq = r.reasoningLastSeq;
+									if (r.reasoning) reasoningBlocks = [r.reasoning];
+								}
 							}
 							const hasLive = Object.prototype.hasOwnProperty.call(r, "liveReasoning") && (r.liveReasoning === null ||
 								(typeof r.liveReasoning?.text === "string" && typeof r.liveReasoning?.running === "boolean"));
 							const retries = Array.isArray(r.retryReasoning) ? r.retryReasoning : null;
-							if (delta || reasoning || hasLive || retries?.length) appendAgentText(delta, reasoning, hasLive ? r.liveReasoning : null, hasLive, retries);
+							if (delta || reasoningBlocks.length || hasLive || retries?.length) appendAgentText(delta, reasoningBlocks, hasLive ? r.liveReasoning : null, hasLive, retries);
+							// Live step-process progress (activity line + elapsed running status).
+							if (Object.prototype.hasOwnProperty.call(r, "progress")) {
+								const progress = normalizeProgress(r.progress);
+								if (JSON.stringify(progress) !== JSON.stringify(temp.state.progress ?? null)) temp.patch({ progress });
+							}
 						});
 						const timer = setInterval(() => {
 							if (!current() || settled || inFlight) return;
@@ -318,7 +343,7 @@ window.__ModuleLoader__.load({
 								// plus the live snapshot the reader was watching.
 								const attempts = (Array.isArray(m.reasoningAttempts) ? m.reasoningAttempts : [])
 									.filter((a) => typeof a?.text === "string" && a.text && a.attemptId !== m.liveAttemptId);
-								if (m.liveReasoning) attempts.push({ attemptId: typeof m.liveAttemptId === "string" ? m.liveAttemptId : null, text: m.liveReasoning.slice(0, 4000).toWellFormed() });
+								if (m.liveReasoning) attempts.push({ attemptId: typeof m.liveAttemptId === "string" ? m.liveAttemptId : null, text: m.liveReasoning.toWellFormed() });
 								return { ...m, streaming: false, liveReasoning: "", liveReasoningRunning: false, liveAttemptId: null, reasoningPreview: null,
 									...(attempts.length ? { reasoningAttempts: attempts.slice(-8) } : {}) };
 							});
@@ -327,7 +352,7 @@ window.__ModuleLoader__.load({
 							settled = true;
 							clearInterval(timer);
 							if (tempPollTimer === timer) tempPollTimer = null;
-							if (current()) temp.patch({ busy: false });
+							if (current()) temp.patch({ busy: false, progress: null });
 						});
 					}
 				}

@@ -1,6 +1,6 @@
 /** Zero-build package-local chunk; see docs/architecture.md. */
 window.__ModuleLoader__.load({
-	id: "dsh-plugin-better-experience",
+	id: "@local/better-experience",
 	chunk: "client.geometry.js",
 	factory: (require) => {
 		// Pure clamps/edge arithmetic plus DOM gesture adapters. No chat/transport.

@@ -11,7 +11,7 @@
  * no public Switch primitive is verified in this repo pair.
  */
 window.__ModuleLoader__.load({
-	id: "dsh-plugin-better-experience",
+	id: "@local/better-experience",
 	chunk: "client.settings.js",
 	factory: (require) => {
 		// `require` is intentionally untouched: cross-chunk loads stay async
@@ -111,7 +111,7 @@ window.__ModuleLoader__.load({
 				return h("div", { className: "dsh-btw-settings" },
 					group("功能开关",
 						switchRow({ key: "enableChime", text: "提示音", checked: p.enableChime, disabled }),
-						switchRow({ key: "enableTray", text: "侧边完成会话置顶", checked: p.enableTray, disabled }),
+						switchRow({ key: "enableTray", text: "侧边会话置顶", checked: p.enableTray, disabled }),
 						switchRow({ key: "enableProjectTint", text: "项目行着色", checked: p.enableProjectTint, disabled }),
 						switchRow({ key: "enableBadge", text: "任务栏徽标", checked: p.enableBadge, disabled }),
 						switchRow({ key: "enableCtrlExplorer", text: "Ctrl+点击打开资源管理器", checked: p.enableCtrlExplorer, disabled }),

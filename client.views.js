@@ -1,6 +1,6 @@
 /** First-use views. Stores, resource ownership and transport stay in the entry. */
 window.__ModuleLoader__.load({
-	id: "dsh-plugin-better-experience",
+	id: "@local/better-experience",
 	chunk: "client.views.js",
 	factory: (require) => {
 		// Optional browser shared module, not an npm/runtime service dependency.
@@ -20,11 +20,45 @@ window.__ModuleLoader__.load({
 			if (renderable(primitives?.DisclosureRow)) SharedDisclosureRow = primitives.DisclosureRow;
 			if (renderable(primitives?.IconThinkOutlineRegular)) SharedThinkIcon = primitives.IconThinkOutlineRegular;
 			if (renderable(primitives?.TextShimmer)) SharedTextShimmer = primitives.TextShimmer;
-			for (const name of ["FullscreenOutline", "PanelLeftOutline", "PinFill", "PinOutline", "PlusOutline", "CheckSquareOutline", "CheckboxCheckedOutline", "MicrophoneOutline", "ThinkOutline", "DataOutline", "ChevronRightOutline", "ChevronLeftOutline"]) {
+			for (const name of ["FullscreenOutline", "PanelLeftOutline", "PinFill", "PinOutline", "PlusOutline", "CheckSquareOutline", "CheckboxCheckedOutline", "MicrophoneOutline", "ThinkOutline", "DataOutline", "ChevronRightOutline", "ChevronLeftOutline", "BrowseOutline", "SearchOutline", "EditOutline", "ApiOutline", "CodeOutline", "GlobeOutline", "AgentsOutline", "PlanOutline", "QuestionOutline", "Sparkle", "ContextInjectionOutline"]) {
 				const icon = primitives?.["Icon" + name + "Regular"] || primitives?.["Icon" + name + "Medium"];
 				if (renderable(icon)) nativeIcons[name] = icon;
 			}
 		} catch { /* older hosts keep the native select */ }
+
+		// ── live step-process labels (same copy as the main chat's stepProcess keys) ──
+		const PROCESS_DONE_LABELS = { read: "已读取文件", readImage: "已读取图片", write: "已写入文件", search: "已搜索代码", edit: "修改了文件", commands: "执行了命令", code: "运行了代码", webSearch: "已搜索网页", webFetch: "已访问网页", subagents: "已协调子智能体", plan: "更新了计划", questions: "向用户提出了问题", tools: "已调用工具", context: "已注入上下文", thinking: "已完成分析" };
+		const PROCESS_RUNNING_LABELS = { read: "正在读取文件", readImage: "正在读取图片", write: "正在写入文件", search: "正在搜索代码", edit: "正在编辑文件", commands: "正在运行命令", code: "正在运行代码", webSearch: "正在搜索网页", webFetch: "正在访问网页", subagents: "正在协调子智能体", plan: "正在更新计划", questions: "等待你的操作", tools: "正在调用工具" };
+		const PROCESS_PREPARE_LABELS = { read: "准备读取文件", readImage: "准备读取图片", write: "准备写入文件", search: "准备搜索代码", edit: "准备编辑文件", commands: "准备运行命令", code: "准备运行代码", webSearch: "准备搜索网页", webFetch: "准备访问网页", subagents: "准备协调子智能体", plan: "准备更新计划", questions: "准备提问", tools: "准备调用工具" };
+		function processTitle(counts) {
+			const labels = counts.slice(0, 3).map((item) => PROCESS_DONE_LABELS[item.kind]).filter(Boolean);
+			const first = labels[0];
+			if (first === undefined) return "已完成分析";
+			const continuation = (label) => label.charAt(0).toLowerCase() + label.slice(1);
+			const second = labels[1];
+			if (second === undefined) return first;
+			if (labels.length === 2) {
+				const prefix = "已";
+				const shared = prefix !== "" && first.startsWith(prefix) && second.startsWith(prefix);
+				return first + "并" + continuation(shared ? second.slice(prefix.length) : second);
+			}
+			const title = [first, ...labels.slice(1).map(continuation)].join("，");
+			return counts.length > 3 ? title + "等" : title;
+		}
+		function processThinkingTitle(counts) {
+			const first = counts[0];
+			if (first === undefined || first.kind === "context") return "正在分析请求";
+			return processTitle(counts) + "，正在思考下一步";
+		}
+		function formatRunElapsed(ms) {
+			const total = Math.max(0, Math.floor(ms / 1000));
+			const hours = Math.floor(total / 3600);
+			const minutes = Math.floor(total / 60) % 60;
+			const seconds = total % 60;
+			return (hours > 0 ? hours + "小时" : "") + (total >= 60 ? minutes + "分" : "") + seconds + "秒";
+		}
+		// Static whale tail from DSH's RunningWhaleTail fallback path.
+		const WHALE_REST_PATH = "M8.844 13.742C8.967 12.328 8.45 10.4 8.45 9.65C8.45 8.94 8.88 8.43 9.6 8.43C11.285 8.43 12.106 8.281 12.685 8.104C13.71 7.791 14.585 6.768 15.055 5.945C15.137 5.803 14.99 5.641 14.829 5.671C13.829 5.86 12.828 5.376 11.827 4.978C10.659 4.514 9.491 4.707 8.935 4.876C8.805 4.915 8.658 4.819 8.636 4.686C8.468 3.643 7.405 2.615 5.498 2.238C4.54 2.048 3.748 1.574 3.347 1.202C3.252 1.113 3.088 1.125 3.03 1.242C2.628 2.059 2.168 3.82 5.248 6.115C5.82 6.494 6.31 6.785 6.574 7.637C6.72 8.104 6.157 9.168 6.061 9.368C5.157 11.27 5.089 12.19 4.926 13.742";
 
 		const CSS = `
 		/* Shared small window; the dock only supplies its bounds and folding. */
@@ -102,12 +136,39 @@ window.__ModuleLoader__.load({
 		.dsh-btw-context-excerpt{border-inline-start:2px solid var(--dsw-alias-border-l2,rgba(0,0,0,.1));padding-inline-start:8px;margin-block-start:8px;white-space:pre-wrap;overflow-wrap:anywhere;}
 		.dsh-btw-context-source{font-weight:600;}
 		.dsh-btw-msg.agent{align-items:stretch;}
-		.dsh-btw-reasoning{margin:0 0 8px;color:var(--dsw-alias-label-secondary,#57585a);font-size:13px;line-height:1.6;overflow-wrap:anywhere;}
+		/* Think rows copy DSH's main-chat ReasoningRow geometry so the sidebar
+		   reads exactly like the main transcript. */
+		.dsh-btw-reasoning{margin:0 0 8px;}
+		.dsh-btw-reasoning[data-variant=think]{display:flex;flex-direction:column;}
+		.dsh-btw-reasoning[data-variant=think]:not([data-expanded]){contain:size layout;height:calc(24px + var(--dsh-content-font-delta,0px));}
+		details.dsh-btw-reasoning{color:var(--dsw-alias-label-secondary,#57585a);font-size:13px;line-height:1.6;overflow-wrap:anywhere;}
 		.dsh-btw-reasoning>summary{cursor:pointer;color:var(--dsw-alias-label-tertiary,#81858c);}
 		.dsh-btw-reasoning[open]>summary{margin-bottom:6px;}
-		.dsh-btw-think-body{min-width:0;padding:4px 0 4px calc(22px + var(--dsh-content-font-delta,0px));}
-		.dsh-btw-think-separator{width:1px;height:10px;flex:none;margin-inline:4px;background:var(--dsw-alias-border-l2,currentColor);}
-		.dsh-btw-think-preview{min-width:0;color:var(--dsw-alias-label-tertiary,#81858c);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+		.dsh-btw-think-row{overflow:hidden;}
+		.dsh-btw-reasoning[data-expanded] [data-open] [data-disclosure-header]{position:sticky;top:0;z-index:1;background:var(--dsw-alias-bg-base);}
+		.dsh-btw-think-leading{flex-shrink:0;}
+		.dsh-btw-think-title{font-weight:400;}
+		.dsh-btw-think-separator{flex:none;width:2px;height:2px;margin:0 8px;border-radius:1px;background:var(--dsw-alias-label-caption);}
+		.dsh-btw-think-preview{min-width:0;overflow:hidden;flex:1 1 auto;font-size:var(--dsh-content-font-size-secondary,13px);line-height:calc(20px + var(--dsh-content-font-delta-secondary,0px));white-space:nowrap;color:var(--dsw-alias-label-tertiary,#81858c);}
+		.dsh-btw-think-preview-text{display:block;overflow:hidden;text-overflow:ellipsis;}
+		.dsh-btw-think-preview[data-streaming]{mask-image:linear-gradient(to right,black calc(100% - 48px),transparent);}
+		.dsh-btw-think-preview[data-streaming] .dsh-btw-think-preview-text{overflow:visible;text-overflow:clip;}
+		.dsh-btw-reasoning:not([data-preview]) .dsh-btw-think-separator,
+		.dsh-btw-reasoning:not([data-preview]) .dsh-btw-think-preview{display:none;}
+		.dsh-btw-think-body{min-width:0;padding:4px 0 4px calc(22px + var(--dsh-content-font-delta,0px));color:var(--dsw-alias-label-secondary,#57585a);overflow-wrap:anywhere;}
+		.dsh-btw-visually-hidden{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0;}
+		/* Live step-process line and running status: same geometry and tokens as
+		   DSH's main transcript (ChatGroupSeat title + RunningStatus). */
+		.dsh-btw-process{display:flex;max-width:100%;align-items:center;gap:6px;color:var(--dsw-alias-label-tertiary,#81858c);font-size:var(--dsh-content-font-size,14px);line-height:calc(24px + var(--dsh-content-font-delta,0px));text-align:left;-webkit-user-select:none;user-select:none;}
+		.dsh-btw-process-leading{position:relative;flex:none;display:inline-flex;align-items:center;justify-content:center;width:calc(16px + var(--dsh-content-font-delta,0px));height:calc(16px + var(--dsh-content-font-delta,0px));color:inherit;}
+		.dsh-btw-process-leading svg{width:calc(14px + var(--dsh-content-font-delta,0px));height:calc(14px + var(--dsh-content-font-delta,0px));}
+		.dsh-btw-process-label{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+		.dsh-btw-running{position:relative;display:flex;flex-direction:column;align-items:flex-start;--dsw-alias-label-shimmer:var(--dsw-alias-label-deep-diving-shimmer);color:var(--dsw-alias-label-deep-diving);font-size:calc(var(--dsh-content-font-size,14px) - 2px);line-height:calc(22px + var(--dsh-content-font-delta,0px));-webkit-user-select:none;user-select:none;}
+		.dsh-btw-running-divider{position:absolute;top:-4px;left:0;right:0;height:.5px;background:color-mix(in srgb,var(--dsw-alias-border-l1) 75%,var(--dsw-alias-border-l2));opacity:1;pointer-events:none;}
+		.dsh-btw-running-content{display:inline-flex;align-items:center;min-width:0;gap:6px;margin-top:4px;height:calc(28px + var(--dsh-content-font-delta,0px));}
+		.dsh-btw-running-icon{position:relative;display:inline-flex;flex:none;width:calc(14px + var(--dsh-content-font-delta,0px));height:calc(14px + var(--dsh-content-font-delta,0px));overflow:hidden;}
+		.dsh-btw-running-icon svg{display:block;width:100%;height:100%;}
+		.dsh-btw-running-text{min-width:0;font-variant-numeric:tabular-nums;}
 		.dsh-btw-bubble{max-width:85%;white-space:pre-wrap;word-break:break-word;font-size:13px;line-height:20px;padding:8px 12px;border-radius:12px;}
 		.dsh-btw-msg.user .dsh-btw-bubble{background:var(--dsw-specific-selector,#e8e8e8);color:var(--dsw-alias-label-primary,#0f1115);border-bottom-right-radius:4px;}
 		/* Assistant正文 is unboxed, unlike the right-aligned user bubble. */
@@ -255,6 +316,49 @@ window.__ModuleLoader__.load({
 		function createViews({ React, geometry, messageView, modelKey, modelValue, parseModel, catalog, loadModels, loadModelOptions, speech, minimizeTemp, getSidebar, getLayout, getComposerBridge, controllers, tempRegistry, focusTemp, updateGeometry, setWindowPinned, openTemp, presentTemp, registerEscapeSurface }) {
 			const { useEffect, useLayoutEffect, useRef, useState } = React;
 			const h = React.createElement;
+			// ── live thinking status: main-chat process line + running clock ──
+			const PROCESS_ICONS = {
+				thinking: nativeIcons.ThinkOutline || SharedThinkIcon,
+				read: nativeIcons.BrowseOutline || SharedThinkIcon, readImage: nativeIcons.BrowseOutline || SharedThinkIcon,
+				search: nativeIcons.SearchOutline || SharedThinkIcon, edit: nativeIcons.EditOutline || SharedThinkIcon,
+				write: nativeIcons.EditOutline || SharedThinkIcon, commands: nativeIcons.ApiOutline || SharedThinkIcon,
+				code: nativeIcons.CodeOutline || SharedThinkIcon, webSearch: nativeIcons.GlobeOutline || SharedThinkIcon,
+				webFetch: nativeIcons.BrowseOutline || SharedThinkIcon, subagents: nativeIcons.AgentsOutline || SharedThinkIcon,
+				plan: nativeIcons.PlanOutline || SharedThinkIcon, questions: nativeIcons.QuestionOutline || SharedThinkIcon,
+				tools: nativeIcons.Sparkle || SharedThinkIcon, context: nativeIcons.ContextInjectionOutline || SharedThinkIcon,
+			};
+			function ProcessStatusRow({ progress }) {
+				const activity = progress.running || "thinking";
+				const label = progress.preparing
+					? (PROCESS_PREPARE_LABELS[activity] || PROCESS_PREPARE_LABELS.tools)
+					: activity === "thinking"
+						? processThinkingTitle(progress.counts || [])
+						: (PROCESS_RUNNING_LABELS[activity] || PROCESS_RUNNING_LABELS.tools);
+				const title = progress.detail ? label + " · " + progress.detail : label;
+				const Icon = PROCESS_ICONS[activity] || PROCESS_ICONS.thinking;
+				return h("div", { className: "dsh-btw-process", "data-process-activity": activity },
+					h("span", { className: "dsh-btw-process-leading", "aria-hidden": true }, Icon ? h(Icon, { size: 14 }) : null),
+					SharedTextShimmer
+						? h(SharedTextShimmer, { active: true }, h(SharedTextShimmer, { className: "dsh-btw-process-label" }, title))
+						: h("span", { className: "dsh-btw-process-label" }, title));
+			}
+			function RunningStatusLine({ startTime }) {
+				const [now, setNow] = useState(() => Date.now());
+				useEffect(() => {
+					setNow(Date.now());
+					const timer = setInterval(() => setNow(Date.now()), 1000);
+					return () => clearInterval(timer);
+				}, [startTime]);
+				const elapsed = typeof startTime === "number" ? Math.max(0, now - startTime) : null;
+				const label = elapsed === null ? "深度求索中" : "深度求索中，用时 " + formatRunElapsed(elapsed) + " ···";
+				return h("div", { className: "dsh-btw-running" },
+					h("span", { className: "dsh-btw-visually-hidden", role: "status", "aria-live": "polite", "aria-atomic": "true" }, "深度求索中"),
+					h("span", { className: "dsh-btw-running-divider", "aria-hidden": "true" }),
+					h("span", { className: "dsh-btw-running-content" },
+						h("span", { className: "dsh-btw-running-icon", "aria-hidden": "true" },
+							h("svg", { width: "100%", height: "100%", viewBox: "0 0 16 16", fill: "none" }, h("path", { d: WHALE_REST_PATH, stroke: "currentColor", strokeWidth: 1 }))),
+						SharedTextShimmer ? h(SharedTextShimmer, { active: true, className: "dsh-btw-running-text" }, label) : h("span", { className: "dsh-btw-running-text" }, label)));
+			}
 			// The main composer's effort kit (client.js) shared via globalThis: colors,
 			// star field, gradient math and choice building are the exact same objects.
 			const effortKit = typeof globalThis !== "undefined" ? globalThis.__dshBetterExperienceEffort : undefined;
@@ -1010,7 +1114,7 @@ window.__ModuleLoader__.load({
 					const follow = followRef.current = bindTranscriptScroll(port, content);
 					return () => { follow.dispose(); followRef.current = null; };
 				}, [controller.id, s.presentation, s.phase === "error"]);
-				useLayoutEffect(() => { followRef.current?.apply(); }, [s.messages, editorExpanded]);
+				useLayoutEffect(() => { followRef.current?.apply(); }, [s.messages, editorExpanded, s.progress, s.busy]);
 				// Register this surface with the client's single Esc arbiter. Esc ends the
 				// btw the user was last using even when focus sits in the host composer;
 				// native menus, listboxes and dialogs keep their own Escape. The native
@@ -1124,8 +1228,15 @@ window.__ModuleLoader__.load({
 						),
 						dock ? dockHandles : !inline && !standalone ? resizeHandles({ gesture: resizing, read: () => clampGeometry(controller.store.state), write: (geometry) => updateGeometry(controller, geometry), onStart: () => focusTemp(controller.id) }) : null,
 						s.phase === "error" ? h("div", { className: "dsh-btw-empty" }, h("div", { className: "dsh-btw-err" }, s.error), h("div", null, "结束失败，请重试。")) : h("div", { className: "dsh-btw-mbody", ref: bodyRef, tabIndex: 0, "aria-label": dock ? "侧问消息" : "临时聊天消息" },
-							h("div", { className: "dsh-btw-transcript", ref: transcriptRef }, s.messages.length === 0 ? h("div", { className: "dsh-btw-empty" }, s.cwd ? "比如：这个项目是干什么的？" : "问点什么…") : s.messages.map((m, i) => messageView(m, i,
-								s.selecting && !m.streaming && !m.error ? h("input", { className: "dsh-btw-pick", type: "checkbox", checked: s.selected.includes(i), onChange: () => toggleMessage(i), "aria-label": "选择消息 " + (i + 1) }) : null, renderFactorySlot)))),
+							h("div", { className: "dsh-btw-transcript", ref: transcriptRef },
+								s.messages.length === 0
+									? h("div", { key: "empty", className: "dsh-btw-empty" }, s.cwd ? "比如：这个项目是干什么的？" : "问点什么…")
+									: s.messages.map((m, i) => messageView(m, i,
+										s.selecting && !m.streaming && !m.error ? h("input", { className: "dsh-btw-pick", type: "checkbox", checked: s.selected.includes(i), onChange: () => toggleMessage(i), "aria-label": "选择消息 " + (i + 1) }) : null, renderFactorySlot)),
+								s.phase === "active" && s.busy && s.progress ? [
+									h(ProcessStatusRow, { key: "process-status", progress: s.progress }),
+									h(RunningStatusLine, { key: "running-status", startTime: s.progress.startedAt }),
+								] : null)),
 						s.selected.length ? h("div", { className: "dsh-btw-tools" }, h("button", { type: "button", className: "dsh-btw-control", onClick: insertSelected }, "送回来源会话草稿（" + s.selected.length + "）")) : null,
 						s.contextSearching ? h("div", { className: "dsh-btw-status", role: "status" }, "正在查找相关内容…") : null,
 						s.insertionError || s.insertionNotice ? h("div", { className: "dsh-btw-status" + (s.insertionError ? " dsh-btw-err" : ""), role: "status" }, s.insertionError || s.insertionNotice) : null,
@@ -1150,6 +1261,6 @@ window.__ModuleLoader__.load({
 			// list stay owned here, with no synchronous cross-chunk require.
 			return { BtwDockView, BtwTempView, settingsHelpers: { ModelSelect, choiceSelect, SegmentedControl: SharedSegmentedControl, modelValue, CONTEXT_OPTIONS } };
 		}
-		return { createViews, MarkdownText: SharedMarkdown, DisclosureRow: SharedDisclosureRow, ThinkIcon: SharedThinkIcon, TextShimmer: SharedTextShimmer, CSS };
+		return { createViews, MarkdownText: SharedMarkdown, DisclosureRow: SharedDisclosureRow, ThinkIcon: SharedThinkIcon, TextShimmer: SharedTextShimmer, CSS, processHelpers: { processTitle, processThinkingTitle, formatRunElapsed } };
 	},
 });

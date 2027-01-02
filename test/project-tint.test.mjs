@@ -64,7 +64,7 @@ test('client.js tints project rows, follows enableProjectTint live, and cleans u
   const sandbox = { window, document, console, setTimeout, clearTimeout, Promise, Object, Array, Map, Set, WeakMap, JSON, Date, Math, String, Boolean, Number, RegExp, URL, URLSearchParams };
   vm.createContext(sandbox);
   vm.runInContext(read('client.js'), sandbox, { filename: 'client.js' });
-  assert.equal(spec.id, 'dsh-plugin-better-experience');
+  assert.equal(spec.id, '@local/better-experience');
   const plugin = spec.factory(require);
 
   let settings = { enableTray: true, enableCtrlExplorer: true, enableSessionPrompt: true };
@@ -146,7 +146,7 @@ test('settings card exposes the sixth switch and saves enableProjectTint', () =>
   let spec;
   const window = { __ModuleLoader__: { load(value) { spec = value; } } };
   vm.runInNewContext(read('client.settings.js'), { window }, { filename: 'client.settings.js' });
-  assert.equal(spec.id, 'dsh-plugin-better-experience');
+  assert.equal(spec.id, '@local/better-experience');
   const { createSettings } = spec.factory(() => ({}));
   const h = (type, props, ...children) => ({ type, props: props || {}, children });
   const React = { createElement: h, useId: () => 'probe' };
@@ -173,7 +173,7 @@ test('settings card exposes the sixth switch and saves enableProjectTint', () =>
   });
   const tree = BtwSettings();
   const switches = collect(tree, node => node.type === 'input' && node.props.role === 'switch');
-  assert.deepEqual(switches.slice(0, 6).map(node => node.props['aria-label']), ['提示音', '侧边完成会话置顶', '项目行着色', '任务栏徽标', 'Ctrl+点击打开资源管理器', '会话提示词']);
+  assert.deepEqual(switches.slice(0, 6).map(node => node.props['aria-label']), ['提示音', '侧边会话置顶', '项目行着色', '任务栏徽标', 'Ctrl+点击打开资源管理器', '会话提示词']);
   assert.ok(switches.length > 6, 'the existing /btw entry switches remain below the feature switches');
   const tint = switches.find(node => node.props['aria-label'] === '项目行着色');
   assert.equal(tint.props.className, 'dsh-btw-set-toggle');

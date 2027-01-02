@@ -35,7 +35,7 @@ test('settings switch renders a real accessible track/thumb and uses DSH contras
   let spec;
   const window = { __ModuleLoader__: { load(value) { spec = value; } } };
   vm.runInNewContext(read('client.settings.js'), { window }, { filename: 'client.settings.js' });
-  assert.equal(spec.id, 'dsh-plugin-better-experience');
+  assert.equal(spec.id, '@local/better-experience');
   assert.equal(spec.chunk, 'client.settings.js');
   const { createSettings, CSS } = spec.factory(() => ({}));
   for (const fragment of [
@@ -87,7 +87,7 @@ test('settings switch renders a real accessible track/thumb and uses DSH contras
   const tree = BtwSettings();
   const switches = collect(tree, (node) => node.type === 'input' && node.props.role === 'switch');
   assert.deepEqual(switches.map((node) => node.props['aria-label']), [
-    '提示音', '侧边完成会话置顶', '项目行着色', '任务栏徽标',
+    '提示音', '侧边会话置顶', '项目行着色', '任务栏徽标',
     'Ctrl+点击打开资源管理器', '会话提示词', '思考档位滑块',
     '临时聊天', '输入框「顺便问」按钮', '/btw', '右上角入口',
   ]);
@@ -159,7 +159,7 @@ function loadBtwPlugin() {
   };
   vm.createContext(sandbox);
   vm.runInContext(read('client.btw.js'), sandbox, { filename: 'client.btw.js' });
-  assert.equal(spec.id, 'dsh-plugin-better-experience');
+  assert.equal(spec.id, '@local/better-experience');
   assert.equal(spec.chunk, 'client.btw.js');
   const plugin = spec.factory((name) => name === 'react' ? React : {});
   return { plugin, styles };

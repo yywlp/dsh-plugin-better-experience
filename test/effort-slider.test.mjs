@@ -272,7 +272,7 @@ function createEnvironment() {
   };
   vm.createContext(sandbox);
   vm.runInContext(read('client.js'), sandbox, { filename: 'client.js' });
-  assert.equal(spec.id, 'dsh-plugin-better-experience');
+  assert.equal(spec.id, '@local/better-experience');
   const require = (name) => name === 'react'
     ? runtime.React
     : { createPortal(node) { return node; } };
@@ -1274,7 +1274,7 @@ test('settings card exposes reasoning-effort slider as the seventh live switch',
   const switches = collect(tree, (node) => node.type === 'input' && node.props.role === 'switch');
   assert.deepEqual(
     switches.slice(0, 7).map((node) => node.props['aria-label']),
-    ['提示音', '侧边完成会话置顶', '项目行着色', '任务栏徽标', 'Ctrl+点击打开资源管理器', '会话提示词', '思考档位滑块'],
+    ['提示音', '侧边会话置顶', '项目行着色', '任务栏徽标', 'Ctrl+点击打开资源管理器', '会话提示词', '思考档位滑块'],
   );
   const effortSwitch = switches.find((node) => node.props['aria-label'] === '思考档位滑块');
   assert.equal(effortSwitch.props.checked, true);
@@ -1285,5 +1285,5 @@ test('settings card exposes reasoning-effort slider as the seventh live switch',
   const defaults = new Config({});
   assert.equal(defaults.enableEffortSlider.get(), true);
   assert.equal(read('client.btw.js').includes('enableSessionPrompt: true, enableEffortSlider: true'), true);
-  assert.equal(JSON.parse(read('package.json')).version, '3.4.0');
+  assert.equal(JSON.parse(read('package.json')).version, '3.4.1');
 });

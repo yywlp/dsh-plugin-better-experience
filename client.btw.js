@@ -19,14 +19,14 @@
  * Keep these SHA-256 stamps current when changing a sibling so browsers cannot
  * reuse an immutable older chunk after a host restart. The test suite verifies
  * every stamp against the corresponding file.
- * client.controllers.js: bda1ff5af292881d8919813a070a053df703ccaf82537834d2d15643e60c3a59
- * client.geometry.js: 61cdc589ebdced5e5e64ae119593771921e17c719499fd518ce381179b7f27d7
- * client.messages.js: 5f090a74b6e8bf1ca24120dd42f6ec87ca02ba857e0e0c7f939b2e102b89c268
- * client.settings.js: e087d55bb4ee1f9c633bf9b51346393f6562d473291960adacb224c08fa6fbeb
- * client.views.js: 4ab88cb28f45c06922698c7050ec0a3590c7ec821da7ed8e65b1bfbf701e7e5e
+ * client.controllers.js: 6f61e6028725c6d62772b95eeb43eaed7f748658254d3629a148740bd8cf9f14
+ * client.geometry.js: 9b6e4bd51c5c9cfff7b43e50d22386bfe107ad41d9802e7e3d60341d57a2d0f4
+ * client.messages.js: e1cbe1d23bd39f9e7c81b9e2415bbb0f6007355b9640364694394d753a416060
+ * client.settings.js: 136c6bac63ee116b46ad9f5cb0f17c5309f6291d952c0d46b5761bd7ed79690d
+ * client.views.js: bc876ed0989f321a31cec5c496bdca9468a7a9f938cd4e0941a11e75efe3ef66
  */
 window.__ModuleLoader__.load({
-	id: "dsh-plugin-better-experience",
+	id: "@local/better-experience",
 	chunk: "client.btw.js",
 	factory: (require) => {
 		const React = require("react");
@@ -677,7 +677,7 @@ window.__ModuleLoader__.load({
 		// ── temp chat store + actions ──────────────────────────────────
 
 		const emptyTemp = () => ({
-			phase: "idle", sessionId: null, originId: null, cwd: null, messages: [], busy: false, error: null, seq: 0,
+			phase: "idle", sessionId: null, originId: null, cwd: null, messages: [], busy: false, error: null, seq: 0, progress: null,
 			presentation: "hidden", draft: "", selecting: false, selected: [], insertionError: "", insertionNotice: "", contextMode: "none", modelChoice: "default", transcript: "", width: 740, height: 640, x: null, y: null, pinned: false, geometryKey: "",
 		});
 		let sidebar = null, globalLayout = null, composerBridge = null, originSnapshot = null;
@@ -2156,7 +2156,7 @@ window.__ModuleLoader__.load({
 			}
 			if (ctx.slots !== undefined) {
 				const renderSettings = (props) => props?.view === "summary" ? "更好的体验设置" : h(BtwSettingsGate);
-								for (const bundleName of ["dsh-plugin-better-experience"]) {
+								for (const bundleName of ["@local/better-experience", "dsh-plugin-better-experience"]) {
 					fibers.push(ctx.slots.inject("plugins.bundle.config", () => ctx.slots.register({ name: "plugins.bundle.config", key: bundleName }, renderSettings)));
 					fibers.push(ctx.slots.inject("plugins.row.config", () => ctx.slots.register({ name: "plugins.row.config", key: bundleName + "#better-experience" }, renderSettings)));
 				}

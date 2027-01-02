@@ -20,6 +20,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as btw from './btw/index.js';
 import { applySessionPrompt } from './session-prompt.js';
+import { applyRestart } from './restart.js';
 
 export const inject = btw.inject;
 export const Config = btw.Config;
@@ -406,4 +407,8 @@ export function apply(ctx, config) {
 
   // Per-session prompt editor, integrated from @local/dsh-session-prompt 1.2.1.
   applySessionPrompt(ctx, { isEnabled: () => featureEnabled('enableSessionPrompt') });
+
+  // Manual whole-app restart from the main conversation header.
+  applyRestart(ctx);
+
 }

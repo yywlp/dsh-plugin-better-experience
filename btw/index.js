@@ -15,8 +15,8 @@
  * Model credentials remain owned by the injected llm service.
  */
 import z from "@deepseek-ai/schemastery";
-import { link, lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rm, rmdir, unlink } from "node:fs/promises";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { link, lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rm, rmdir, stat, unlink } from "node:fs/promises";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
@@ -54,7 +54,7 @@ export const Config = z.object({
 	enableSlash: z.boolean().default(true).volatile(),
 	showTempEntry: z.boolean().default(true).volatile(),
 	showGlobalTempEntry: z.boolean().default(true).volatile(),
-	// Base Better Experience feature switches (chime, sidebar completed-conversation pinning, project-row
+	// Base Better Experience feature switches (chime, sidebar conversation pinning (running, waiting and finished conversations), project-row
 	// tint, taskbar badge, Ctrl+Click Explorer, per-session prompt editor, reasoning-effort slider).
 	// All default on; the settings card edits them live via the same form scope as the btw entries above.
 	enableChime: z.boolean().default(true).volatile(),
@@ -66,15 +66,15 @@ export const Config = z.object({
 	enableEffortSlider: z.boolean().default(true).volatile(),
 });
 
-const SEND_TIMEOUT_MS = 120_000;
-const ASK_TIMEOUT_MS = 180_000;
 const JOB_TTL_MS = 10 * 60_000;
-const OUTPUT_MAX = 64_000;
-const TEMP_BUFFER_MAX = 256_000;
-const TEMP_CHUNKS_MAX = 4096;
+// Like the main conversation, a btw turn has no wall-clock timeout and no
+// practical length cap: a long reasoning block is part of the answer. These
+// are only memory guards, far beyond anything a model can return.
+const OUTPUT_MAX = 1_000_000;
+const TEMP_BUFFER_MAX = 8_000_000;
+const TEMP_CHUNKS_MAX = 500_000;
 // Bounded retention of superseded/abandoned attempt previews per turn.
 const RETRY_PREVIEWS_MAX = 8;
-const RETRY_PREVIEW_CHARS = 4_000;
 const JOBS_MAX = 32;
 const TEMPS_MAX = 16;
 
@@ -128,23 +128,42 @@ function samePath(a, b) {
 	return process.platform === "win32" || process.platform === "darwin" ? a.toLowerCase() === b.toLowerCase() : a === b;
 }
 
+function isWithin(path, root) {
+	const rel = relative(root, path);
+	return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
 function sessionDir(storage, id, cwd) {
 	if (!UUID.test(id)) throw new Error("无效临时会话 ID");
 	return join(storage.root, cwd === undefined ? "_no-cwd" : projectKey(cwd), id);
 }
 
-// Reject symlinks in every existing component, not just the final directory.
-async function assertDirectory(path) {
+// Reject links inside every plugin-owned component. The configured DSH home
+// itself may be a junction/symlink (for example, a relocated Windows profile);
+// pin its physical target at startup so a later retarget is still rejected.
+async function assertDirectory(path, storage) {
 	const absolute = resolve(path);
+	const home = storage?.home === undefined ? undefined : resolve(storage.home);
+	const canonicalHome = storage?.canonicalHome;
+	if (home !== undefined && (typeof canonicalHome !== "string" || !isAbsolute(canonicalHome))) throw new Error("受信任的 DSH 主目录无效");
 	let current = absolute;
 	while (true) {
+		if (home !== undefined && samePath(current, home)) {
+			if (!(await stat(current)).isDirectory()) throw new Error(`不安全的目录: ${current}`);
+			break;
+		}
 		const info = await lstat(current);
 		if (!info.isDirectory() || info.isSymbolicLink()) throw new Error(`不安全的目录: ${current}`);
 		const parent = dirname(current);
 		if (parent === current) break;
 		current = parent;
 	}
-	if (await realpath(absolute) !== absolute) throw new Error(`目录 realpath 不匹配: ${absolute}`);
+	let expected = absolute;
+	if (home !== undefined) {
+		if (samePath(absolute, home)) expected = canonicalHome;
+		else if (isWithin(absolute, home)) expected = join(canonicalHome, relative(home, absolute));
+	}
+	if (!samePath(await realpath(absolute), expected)) throw new Error(`目录 realpath 不匹配: ${absolute}`);
 }
 
 async function maybeStat(path) {
@@ -154,16 +173,16 @@ async function maybeStat(path) {
 const identity = info => ({ dev: String(info.dev), ino: String(info.ino) });
 const sameIdentity = (info, expected) => info && expected && String(info.dev) === expected.dev && String(info.ino) === expected.ino;
 
-async function ensureDirectory(path) {
+async function ensureDirectory(path, storage) {
 	if (!await maybeStat(path)) {
-		await ensureDirectory(dirname(path));
+		await ensureDirectory(dirname(path), storage);
 		try { await mkdir(path, { mode: 0o700 }); }
 		catch (error) { if (error.code !== "EEXIST") throw error; }
-		await assertDirectory(path);
+		await assertDirectory(path, storage);
 		await syncDirectory(dirname(path));
 		return;
 	}
-	await assertDirectory(path);
+	await assertDirectory(path, storage);
 }
 
 // Directory fsync now comes from host-platform.js: POSIX-strict, with an
@@ -218,8 +237,10 @@ async function verifyDefaultJsonl(ctx, profile) {
 		const home = paths.dshHomePath();
 		const root = paths.dshHomePath("sessions");
 		if (!isAbsolute(home) || home !== resolve(home) || root !== join(home, "sessions")) throw new Error("默认 root 无效");
+		if (!(await stat(home)).isDirectory()) throw new Error("默认 DSH 主目录不是目录");
+		const canonicalHome = await realpath(home);
 		const persistence = ctx.get("sessionPersistence");
-		const storage = { home, root, records: join(home, ".btw-temp-records"), persistence, token: persistence?.identity, runtime,
+		const storage = { home, canonicalHome, root, records: join(home, ".btw-temp-records"), persistence, token: persistence?.identity, runtime,
 			JsonlSessionPersistence: jsonl.JsonlSessionPersistence };
 		assertBackend(ctx, storage);
 		await verifyJsonlLayout(load, jsonl, persistence.config.compression);
@@ -246,10 +267,10 @@ function assertBackend(ctx, storage) {
 }
 
 async function reserveTemp(storage, cwd, requestedId) {
-	await ensureDirectory(storage.root);
-	await ensureDirectory(storage.records);
+	await ensureDirectory(storage.root, storage);
+	await ensureDirectory(storage.records, storage);
 	const project = join(storage.root, cwd === undefined ? "_no-cwd" : projectKey(cwd));
-	await ensureDirectory(project);
+	await ensureDirectory(project, storage);
 	for (let attempt = 0; attempt < 8; attempt++) {
 		const id = requestedId ?? randomUUID(), dir = sessionDir(storage, id, cwd);
 		try { await mkdir(dir, { mode: 0o700 }); }
@@ -294,8 +315,8 @@ function validRecord(record, name, storage) {
 		&& validOwner(record.owner);
 }
 
-async function assertOwnedDirectory(path, expected) {
-	await assertDirectory(path);
+async function assertOwnedDirectory(path, expected, storage) {
+	await assertDirectory(path, storage);
 	if (!sameIdentity(await maybeStat(path), expected)) throw new Error(`目录身份已改变: ${path}`);
 }
 
@@ -321,13 +342,13 @@ async function verifyLocation(ctx, storage, record, allowVanished = false) {
 	assertBackend(ctx, storage.workspace ? storage.jsonlStorage : storage);
 	if (storage.workspace && (storage.root !== join(storage.home, ".btw-native-workspaces") || record.cwd !== null)) throw new Error("临时工作区恢复记录不匹配");
 	const cwd = record.cwd ?? undefined, dir = sessionDir(storage, record.id, cwd);
-	await assertOwnedDirectory(storage.root, record.rootIdentity);
+	await assertOwnedDirectory(storage.root, record.rootIdentity, storage);
 	// The per-session parent is removed once it is empty; a retried close must
 	// not fail on its own earlier removal. Replaced parents still fail.
 	const parent = dirname(dir);
-	if (await maybeStat(parent)) await assertOwnedDirectory(parent, record.projectIdentity);
+	if (await maybeStat(parent)) await assertOwnedDirectory(parent, record.projectIdentity, storage);
 	const info = await maybeStat(dir);
-	if (info) await assertOwnedDirectory(dir, record.dirIdentity);
+	if (info) await assertOwnedDirectory(dir, record.dirIdentity, storage);
 	const snapshot = storage.workspace ? undefined : await storage.persistence.stat(record.id);
 	if (snapshot !== undefined) {
 		if (snapshot.header?.id !== record.id || snapshot.header.cwd !== cwd) throw new Error("会话身份不匹配，保留恢复记录");
@@ -337,7 +358,7 @@ async function verifyLocation(ctx, storage, record, allowVanished = false) {
 	// Pending/failed creation can legitimately have no stat or location. The
 	// exclusive reservation plus unchanged inode is the deletion authority.
 	await verifyTree(dir, allowVanished);
-	await assertOwnedDirectory(dir, record.dirIdentity);
+	await assertOwnedDirectory(dir, record.dirIdentity, storage);
 	return dir;
 }
 
@@ -380,7 +401,7 @@ async function deleteReservation(ctx, storage, record, { claimWriter = false } =
 	}
 	await syncDirectory(syncTarget);
 	await storage.afterDelete?.(record);
-	await assertDirectory(storage.records);
+	await assertDirectory(storage.records, storage);
 	const info = await maybeStat(record.path);
 	if (info) {
 		if (!info.isFile() || info.isSymbolicLink() || !sameIdentity(info, record.fileIdentity)) throw new Error("恢复记录身份已改变");
@@ -393,7 +414,7 @@ async function deleteReservation(ctx, storage, record, { claimWriter = false } =
 async function recoverTemps(ctx, storage, agents) {
 	assertBackend(ctx, storage.workspace ? storage.jsonlStorage : storage);
 	if (!await maybeStat(storage.records)) return;
-	await assertDirectory(storage.records);
+	await assertDirectory(storage.records, storage);
 	for (const name of await readdir(storage.records)) {
 		if (!name.endsWith(".json")) continue;
 		try {
@@ -519,15 +540,188 @@ function finalAssistantOutput(events) {
 	return message.map((part) => (part?.type === "text" && typeof part.text === "string" ? part.text : "")).join("").trim();
 }
 
-/** Keep a bounded preview of a superseded or abandoned attempt's reasoning.
+/** Keep a preview of a superseded or abandoned attempt's reasoning.
  * Retained previews are display-only: they never enter the committed
  * reasoning cursor, the answer output, or any durable event. */
 function retainRetryPreview(output) {
 	const live = output.liveReasoning;
 	if (!live || live.ended || !live.text || !Array.isArray(output.retryReasoning)) return;
 	if (output.retryReasoning.some((item) => item.attemptId === live.attemptId)) return;
-	output.retryReasoning.push({ attemptId: live.attemptId, text: live.text.slice(0, RETRY_PREVIEW_CHARS).toWellFormed() });
+	output.retryReasoning.push({ attemptId: live.attemptId, text: live.text.toWellFormed() });
 	if (output.retryReasoning.length > RETRY_PREVIEWS_MAX) output.retryReasoning.splice(0, output.retryReasoning.length - RETRY_PREVIEWS_MAX);
+}
+
+// ── live thinking progress (mirrors the main chat's step-process status) ──
+// The sidebar shows the same activity line and elapsed-time running status as
+// the main transcript. Activity categories, detail keys, and the duration
+// formatting below follow dsh-client-ui-chat's process-activity/step-process.
+
+const PROGRESS_DETAIL_KEYS = [
+	"title", "description", "objective", "task", "task_name", "name", "question", "questions", "prompt", "message",
+	"command", "cmd", "queries", "query", "pattern", "url", "uri", "file_path", "path", "target", "action", "status",
+];
+const PROGRESS_DETAIL_MAX_CHARS = 160;
+
+function progressToolActivity(name) {
+	if (name === "read") return "read";
+	if (name === "read_image") return "readImage";
+	if (name === "grep" || name === "glob" || name.endsWith("_inspect")) return "search";
+	if (name === "write") return "write";
+	if (name === "edit" || name === "apply_patch") return "edit";
+	if (["bash", "pwsh", "exec_command", "write_stdin"].includes(name) || name.startsWith("terminal_")) return "commands";
+	if (name === "run_code" || name === "cua_run_code") return "code";
+	if (name === "web_search") return "webSearch";
+	if (name === "web_fetch") return "webFetch";
+	if (name === "subagent" || name.startsWith("subagent_")) return "subagents";
+	if (["todo_write", "create_goal", "update_goal", "get_goal"].includes(name)) return "plan";
+	if (name === "ask_user_question" || name === "request_user_input") return "questions";
+	return "tools";
+}
+
+function progressDetailValue(value) {
+	const text = typeof value === "string" ? value
+		: Array.isArray(value) && value.every((item) => typeof item === "string") ? value.join(", ") : "";
+	if (!text) return "";
+	const normalized = text.replace(/\s+/g, " ").trim();
+	if (!normalized) return "";
+	const chars = Array.from(normalized);
+	return chars.length <= PROGRESS_DETAIL_MAX_CHARS ? normalized : chars.slice(0, PROGRESS_DETAIL_MAX_CHARS - 1).join("").trimEnd() + "…";
+}
+
+function progressDetailFromArgs(raw) {
+	if (typeof raw !== "string" || !raw) return "";
+	let args;
+	try { args = JSON.parse(raw); } catch { return ""; }
+	if (!args || typeof args !== "object" || Array.isArray(args)) return "";
+	for (const key of PROGRESS_DETAIL_KEYS) {
+		if (!Object.prototype.hasOwnProperty.call(args, key)) continue;
+		if (key === "questions") {
+			const list = args.questions;
+			if (Array.isArray(list)) {
+				for (const item of list) {
+					if (!item || typeof item !== "object") continue;
+					const detail = progressDetailValue(item.question);
+					if (detail) return detail;
+				}
+			}
+			continue;
+		}
+		const detail = progressDetailValue(args[key]);
+		if (detail) return detail;
+	}
+	return "";
+}
+
+/** Display-ready reasoning text: strips the leading <signature> envelope. */
+function progressReasoningDisplay(text) {
+	if (typeof text !== "string" || !text) return "";
+	if (text[0] !== "<") return text;
+	const start = "<signature>", end = "</signature>";
+	if (start.startsWith(text)) return "";
+	if (!text.startsWith(start)) return text;
+	const boundary = text.indexOf(end, start.length);
+	if (boundary < 0) return "";
+	let from = boundary + end.length;
+	while (from < text.length) {
+		if (text[from] === "\n") from++;
+		else if (text[from] === "\r" && text[from + 1] === "\n") from += 2;
+		else break;
+	}
+	return text.slice(from);
+}
+
+/** Last non-empty paragraph of the streaming reasoning, as the main chat shows it. */
+function progressReasoningDetail(text) {
+	const display = progressReasoningDisplay(text);
+	if (!display) return "";
+	const paragraphs = display.split(/\r?\n[\t ]*\r?\n/);
+	for (let i = paragraphs.length - 1; i >= 0; i--) {
+		const detail = progressDetailValue(paragraphs[i].replaceAll("**", ""));
+		if (detail) return detail;
+	}
+	return "";
+}
+
+function createProgressState() {
+	return { turn: null, startedAt: null, ended: false, counts: new Map(), calls: new Map(), preparing: null, seq: -1 };
+}
+
+function trackProgress(p, event) {
+	const data = event.data;
+	if (event.type === "turn/start" && Number.isSafeInteger(data?.turn)) {
+		if (p.turn === null || data.turn > p.turn) {
+			p.turn = data.turn;
+			p.startedAt = Number.isFinite(event.time) ? event.time : null;
+			p.ended = false;
+			p.counts = new Map();
+			p.calls = new Map();
+			p.preparing = null;
+		}
+		return;
+	}
+	if (p.turn === null || p.ended) return;
+	if (event.type === "tool/call" && data && typeof data.callId === "string" && typeof data.name === "string") {
+		const id = String(data.callId);
+		const previous = p.calls.get(id);
+		const kind = progressToolActivity(data.name);
+		if (!previous) p.counts.set(kind, (p.counts.get(kind) ?? 0) + 1);
+		const detail = progressDetailFromArgs(data.arguments) || progressDetailValue(data.name);
+		p.calls.set(id, { kind, name: data.name, phase: "start", detail, time: Number.isFinite(event.time) ? event.time : 0 });
+		if (p.preparing === id) p.preparing = null;
+	} else if (event.type === "tool/result") {
+		const callId = data?.message?.source?.callId;
+		if (callId === undefined || callId === null) return;
+		const id = String(callId);
+		const call = p.calls.get(id);
+		if (call) p.calls.set(id, { ...call, phase: "done" });
+		if (p.preparing === id) p.preparing = null;
+	} else if (event.type === "turn/end") {
+		p.ended = true;
+		p.preparing = null;
+	}
+}
+
+/** A tool call is being streamed (preparing) before its tool/call event lands. */
+function notePreparingTool(output, id, name, argumentsText, sealed) {
+	const p = output.progress;
+	if (!output.active || !p || p.ended || id === undefined || id === null) return;
+	const key = String(id);
+	let call = p.calls.get(key);
+	if (call && call.phase !== "preparing") return;
+	if (!call) {
+		if (typeof name !== "string" || !name) return;
+		const kind = progressToolActivity(name);
+		call = { kind, name, phase: "preparing", detail: "", time: 0, argsText: "" };
+		p.calls.set(key, call);
+		p.counts.set(kind, (p.counts.get(kind) ?? 0) + 1);
+	}
+	if (sealed) call.argsText = typeof argumentsText === "string" ? argumentsText : call.argsText;
+	else if (typeof argumentsText === "string") call.argsText += argumentsText;
+	const detail = progressDetailFromArgs(call.argsText);
+	if (detail) call.detail = detail;
+	p.preparing = key;
+}
+
+/** Poll payload for the sidebar's step-process line and elapsed-time status. */
+function progressSnapshot(output) {
+	const p = output.progress;
+	if (!output.active || output.error || !p || p.ended) return null;
+	const counts = [...p.counts].map(([kind, count]) => ({ kind, count })).sort((a, b) => b.count - a.count);
+	let running = null, preparing = false, detail = "";
+	if (p.preparing !== null) {
+		const call = p.calls.get(p.preparing);
+		if (call && call.phase === "preparing") { running = call.kind; preparing = true; detail = call.detail || ""; }
+	}
+	if (running === null) {
+		let latest = null;
+		for (const call of p.calls.values()) {
+			if (call.phase !== "start") continue;
+			if (latest === null || call.time >= latest.time) latest = call;
+		}
+		if (latest !== null) { running = latest.kind; detail = latest.detail || ""; }
+	}
+	if (running === null) detail = progressReasoningDetail(output.liveReasoning?.text ?? "");
+	return { startedAt: p.startedAt, counts, running, preparing, detail };
 }
 
 /** Observe current runtime frames; assistant/chunk is no longer a durable event. */
@@ -580,8 +774,8 @@ function trackOutput(childCtx, child, output, sessionId) {
 			if (part?.type === "reasoning-delta" && Number.isSafeInteger(part.index) && part.index >= 0
 				&& typeof part.text === "string" && part.text) {
 				if (output.turnSize + live.text.length + part.text.length > OUTPUT_MAX
-					|| output.size + output.pendingReasoningSize + live.text.length + part.text.length > TEMP_BUFFER_MAX
-					|| output.chunks.length + output.reasoningChunks.length + output.pendingReasoning.length + live.chunks >= TEMP_CHUNKS_MAX) return overflow();
+					|| output.size + live.text.length + part.text.length > TEMP_BUFFER_MAX
+					|| output.chunks.length + output.reasoningChunks.length + live.chunks >= TEMP_CHUNKS_MAX) return overflow();
 				live.text += part.text;
 				live.chunks++;
 				live.running = true;
@@ -592,19 +786,29 @@ function trackOutput(childCtx, child, output, sessionId) {
 				live.running = false;
 			} else if (part?.type === "text-delta" && typeof part.text === "string" && part.text) {
 				live.running = false;
+			} else if (part?.type === "tool-call-delta") {
+				notePreparingTool(output, part.id, part.name, part.argumentsDelta, false);
+			} else if (part?.type === "block-end" && part.block?.type === "tool-call") {
+				notePreparingTool(output, part.block.id, part.block.name, part.block.arguments, true);
 			}
 		}
 		if (frame.type !== "chunk") return;
 		const chunk = frame.chunk;
 		if (chunk?.type !== "text-delta" || typeof chunk.text !== "string" || !chunk.text) return;
-		if (output.turnSize + (output.liveReasoning?.text.length ?? 0) + chunk.text.length > OUTPUT_MAX || output.size + output.pendingReasoningSize + (output.liveReasoning?.text.length ?? 0) + chunk.text.length > TEMP_BUFFER_MAX
-			|| output.chunks.length + output.reasoningChunks.length + output.pendingReasoning.length + (output.liveReasoning?.chunks ?? 0) >= TEMP_CHUNKS_MAX) return overflow();
+		if (output.turnSize + (output.liveReasoning?.text.length ?? 0) + chunk.text.length > OUTPUT_MAX || output.size + (output.liveReasoning?.text.length ?? 0) + chunk.text.length > TEMP_BUFFER_MAX
+			|| output.chunks.length + output.reasoningChunks.length + (output.liveReasoning?.chunks ?? 0) >= TEMP_CHUNKS_MAX) return overflow();
 		output.turnSize += chunk.text.length;
 		output.size += chunk.text.length;
 		output.chunks.push(chunk.text);
 	});
 	childCtx.on("session/event", (session, event) => {
 		if (session !== child.session) return;
+		// Live step-process activity for the sidebar's thinking status; its own
+		// seq cursor keeps duplicate deliveries out regardless of reasoning state.
+		if (output.active && !output.error && Number.isSafeInteger(event.seq) && event.seq >= 0 && event.seq > output.progress.seq) {
+			output.progress.seq = event.seq;
+			trackProgress(output.progress, event);
+		}
 		// Committed reasoning remains exclusively sourced from ordered rc.1
 		// assistant/message events; live frames never enter this cursor.
 		if (Number.isSafeInteger(event.seq) && event.seq >= 0 && event.seq > output.reasoningEventSeq) {
@@ -616,25 +820,28 @@ function trackOutput(childCtx, child, output, sessionId) {
 			} else if (output.active && !output.error && data?.turn === output.reasoningTurn && !output.reasoningEnded) {
 				if (event.type === "turn/end") {
 					output.reasoningEnded = true;
-					output.reasoningCompleted = data.reason?.kind === "completed";
-					if (!output.reasoningCompleted) { retainRetryPreview(output); output.liveReasoning = null; }
+					if (data.reason?.kind !== "completed") { retainRetryPreview(output); output.liveReasoning = null; }
 				} else if (event.type === "assistant/message" && data.interrupted === undefined
 					&& data.message?.role === "assistant" && Array.isArray(data.message.content)) {
+					// Like the main transcript, a committed reasoning block becomes readable
+					// as soon as its step commits, not only after the whole turn ends.
 					for (const part of data.message.content) {
 						if (part?.type !== "reasoning" || typeof part.text !== "string" || !part.text) continue;
 						if (output.turnSize + part.text.length > OUTPUT_MAX
-							|| output.size + output.pendingReasoningSize + (output.liveReasoning?.text.length ?? 0) + part.text.length > TEMP_BUFFER_MAX
-							|| output.chunks.length + output.reasoningChunks.length + output.pendingReasoning.length + (output.liveReasoning?.chunks ?? 0) >= TEMP_CHUNKS_MAX) return overflow();
+							|| output.size + (output.liveReasoning?.text.length ?? 0) + part.text.length > TEMP_BUFFER_MAX
+							|| output.chunks.length + output.reasoningChunks.length + (output.liveReasoning?.chunks ?? 0) >= TEMP_CHUNKS_MAX) return overflow();
 						output.turnSize += part.text.length;
-						output.pendingReasoningSize += part.text.length;
-						output.pendingReasoning.push(part.text);
+						output.size += part.text.length;
+						output.reasoningChunks.push(part.text);
 					}
+					// The committed text supersedes the live cursor for this attempt.
+					output.liveReasoning = null;
 				}
 			}
 		}
 		if (!output.active || output.error || event.type !== "assistant/message") return;
 		const text = finalAssistantOutput([event]);
-		if (text.length + output.pendingReasoningSize > OUTPUT_MAX) return overflow();
+		if (text.length > OUTPUT_MAX) return overflow();
 		if (text !== "") output.message = text;
 	});
 }
@@ -664,6 +871,10 @@ export function apply(ctx, config = {}) {
 }
 
 export const NATIVE_BACKEND = "btw-native-json";
+// Deterministic boundary for unit tests: live thinking-progress helpers only.
+export const progressInternals = { createProgressState, trackProgress, notePreparingTool, progressSnapshot, progressToolActivity, progressDetailFromArgs };
+// Deterministic boundary for storage tests: link policy only, no live service.
+export const storageInternals = { assertDirectory, ensureDirectory };
 const NATIVE_DOMAIN = "session_projcache";
 const STORAGE_DOMAIN_PLUGIN = "@deepseek-ai/dsh-storage-domain";
 
@@ -985,10 +1196,7 @@ function applyHost(ctx, config = {}, routeError) {
 			if (job.text.length + text.length > OUTPUT_MAX) throw new Error("侧问输出已达上限");
 			job.text += text;
 		};
-		job.timer = setTimeout(() => {
-			try { job.ac.abort(); } catch { /* already settled */ }
-			finish("侧问超时（3 分钟），已取消");
-		}, ASK_TIMEOUT_MS);
+		job.timer = null;
 		(async () => {
 			try {
 				if (selection === undefined || !selection.provider || !selection.model) {
@@ -1412,9 +1620,9 @@ function applyHost(ctx, config = {}, routeError) {
 		const child = childDelegation(delegation, parent, cwd);
 		const record = await reserveTemp(storage, cwd);
 		const id = record.id;
-		const output = { chunks: [], reasoningChunks: [], pendingReasoning: [], pendingReasoningSize: 0,
-			reasoningEventSeq: -1, lastReasoningTurn: 0, reasoningTurn: null, reasoningEnded: false, reasoningCompleted: false,
-			message: "", size: 0, turnSize: 0, active: false, error: null, liveReasoning: null, liveRevision: -1, liveAttempt: 0, retryReasoning: [] };
+		const output = { chunks: [], reasoningChunks: [], reasoningEventSeq: -1, lastReasoningTurn: 0, reasoningTurn: null, reasoningEnded: false,
+			message: "", size: 0, turnSize: 0, active: false, error: null, liveReasoning: null, liveRevision: -1, liveAttempt: 0, retryReasoning: [],
+			progress: createProgressState() };
 		let handle;
 		try {
 			assertBackend(ctx, storage);
@@ -1462,7 +1670,8 @@ function applyHost(ctx, config = {}, routeError) {
 		entry.ac = new AbortController();
 		if (contextTurn) { contextTurn.signal = entry.ac.signal; entry.reader.current = contextTurn; }
 		Object.assign(entry.output, { active: true, message: "", error: null, turnSize: 0,
-			pendingReasoning: [], pendingReasoningSize: 0, reasoningTurn: null, reasoningEnded: false, reasoningCompleted: false, liveReasoning: null });
+			reasoningTurn: null, reasoningEnded: false, liveReasoning: null });
+		entry.output.progress = createProgressState();
 		entry.output.retryReasoning = []; // prior-attempt previews never cross sends
 		entry.output.abort = error => {
 			entry.state = "failed"; // a cancelled loop must be closed before reuse
@@ -1472,8 +1681,8 @@ function applyHost(ctx, config = {}, routeError) {
 		};
 		const startChunk = entry.output.chunks.length;
 		entry.sending = (async () => {
-			// This deadline covers both snapshot search and the child turn.
-			const timer = setTimeout(() => entry.output.abort(new Error(`临时聊天超时（${SEND_TIMEOUT_MS / 1000}s），请关闭清理`)), SEND_TIMEOUT_MS);
+			// No wall-clock deadline: like the main conversation, a slow model may
+			// think for as long as it needs. Closing the chat cancels the signal.
 			const work = (async () => {
 				const question = text || "请看图片。";
 				let imageParts = [];
@@ -1502,7 +1711,7 @@ function applyHost(ctx, config = {}, routeError) {
 				if (entry.output.error) throw new Error(entry.output.error);
 				const output = entry.output.message || entry.output.chunks.slice(startChunk).join("");
 				if (!output.trim()) throw new Error("模型返回空回答");
-				if (output.length + entry.output.pendingReasoningSize > OUTPUT_MAX) {
+				if (output.length > OUTPUT_MAX) {
 					const error = new Error("临时聊天输出或缓冲已达上限，请关闭清理");
 					entry.output.abort(error);
 					throw error;
@@ -1512,22 +1721,13 @@ function applyHost(ctx, config = {}, routeError) {
 			try {
 				const result = await withSignal(work, entry.ac.signal);
 				if (entry.ac.signal.aborted || entry.state !== "open") throw new Error("临时聊天已取消");
-				// Publish atomically only after a completed turn AND successful send.
-				// A later failure/cancel must not expose even committed step reasoning.
-				if (entry.output.reasoningCompleted) {
-					entry.output.reasoningChunks.push(...entry.output.pendingReasoning);
-					entry.output.size += entry.output.pendingReasoningSize;
-				}
 				return result;
 			} catch (error) {
 				return err("发送失败：" + (error instanceof Error ? error.message : String(error)));
 			} finally {
-				clearTimeout(timer);
 				if (entry.reader) entry.reader.current = null;
 				entry.output.active = false;
 				entry.output.liveReasoning = null;
-				entry.output.pendingReasoning = [];
-				entry.output.pendingReasoningSize = 0;
 				entry.busy = false;
 			}
 		})();
@@ -1543,12 +1743,18 @@ function applyHost(ctx, config = {}, routeError) {
 		// Opt in explicitly so legacy text-only callers retain their exact shape.
 		if (payload?.fromReasoningSeq !== undefined) {
 			const from = Number.isSafeInteger(payload.fromReasoningSeq) && payload.fromReasoningSeq >= 0 ? payload.fromReasoningSeq : 0;
-			value.reasoning = entry.output.reasoningChunks.slice(from).join("");
+			const blocks = entry.output.reasoningChunks.slice(from);
+			value.reasoning = blocks.join("");
+			// Each committed reasoning block stays separate, like the main transcript's
+			// per-step Think rows. Legacy clients fall back to the joined string above.
+			value.reasoningBlocks = blocks;
 			value.reasoningLastSeq = entry.output.reasoningChunks.length;
 		}
 		if (payload?.includeLiveReasoning === true) {
 			const live = entry.state === "open" && entry.output.active && !entry.output.error ? entry.output.liveReasoning : null;
 			value.liveReasoning = live ? { attemptId: live.attemptId, revision: live.revision, text: live.text, running: live.running } : null;
+			// The sidebar's step-process line and elapsed-time running status.
+			value.progress = progressSnapshot(entry.output);
 			// Bounded previews of this turn's superseded/abandoned attempts. They
 			// stay readable for the reader but never enter committed reasoning or
 			// the answer; the next send clears them.

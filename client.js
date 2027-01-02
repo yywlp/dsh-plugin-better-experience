@@ -2,15 +2,16 @@
  * Client half of the better-experience bundle.
  *
  * A small tray pinned to the top of the sidebar's workspace list. It lists the
- * main conversations that need the user: those waiting for an answer (a
- * pending approval or question) at the top, then those whose latest turn
- * finished (or failed) and are still unread — the same "completion unread"
- * state the sidebar rows show. Clicking an entry opens that conversation in
- * the main view and scrolls the sidebar to its row; a completion the user is
- * already looking at never shows up here.
+ * main conversations that need the user or are still running: those waiting
+ * for an answer (a pending approval or question) at the top, then those with
+ * a running turn, then those whose latest turn finished (or failed) and are
+ * still unread — the same "completion unread" state the sidebar rows show.
+ * Clicking an entry opens that conversation in the main view and scrolls the
+ * sidebar to its row; a completion the user is already looking at never shows
+ * up here.
  */
 window.__ModuleLoader__.load({
-  id: 'dsh-plugin-better-experience',
+  id: '@local/better-experience',
   factory(require) {
     const React = require('react');
     const ReactDOM = require('react-dom');
@@ -761,10 +762,11 @@ window.__ModuleLoader__.load({
       return document.querySelector(`[data-row-key="${escaped}"]`);
     }
 
-    /**
-     * Main conversations waiting for an answer or finished but unread.
-     * Conversations waiting for an answer come first, then newest first.
-     */
+   /**
+     * Main conversations waiting for an answer, still running, or finished but
+     * unread. Waiting come first, then running, then finished; newest first
+     * within each group.
+    */
     function attentionItems(statuses, sessions) {
       const rows = sessions && sessions.byId ? sessions.byId : {};
       const out = [];
@@ -772,7 +774,8 @@ window.__ModuleLoader__.load({
       for (const [id, status] of statuses) {
         if (!status) continue;
         const waiting = status.pendingInteraction !== undefined && status.pendingInteraction !== null;
-        if (!waiting && !status.completionUnread) continue;
+        const running = !waiting && status.running === true;
+        if (!waiting && !running && !status.completionUnread) continue;
         const row = rows[id];
         if (!row) continue;
         // Subagent and side sessions never appear in the sidebar workspace list.
@@ -781,12 +784,31 @@ window.__ModuleLoader__.load({
           id,
           title: row.displayTitle || row.title || id,
           waiting,
-          failed: !waiting && status.completionFailed === true,
+          running,
+          failed: !waiting && !running && status.completionFailed === true,
           updatedAt: typeof row.updatedAt === 'number' ? row.updatedAt : 0,
         });
       }
-      out.sort((left, right) => (Number(right.waiting) - Number(left.waiting)) || (right.updatedAt - left.updatedAt));
+      const rank = (item) => (item.waiting ? 0 : item.running ? 1 : 2);
+      out.sort((left, right) => (rank(left) - rank(right)) || (right.updatedAt - left.updatedAt));
       return out;
+    }
+
+    /** Header counts and label for the tray's current entries. */
+    function traySummary(items) {
+      let waiting = 0;
+      let running = 0;
+      let done = 0;
+      for (const item of items || []) {
+        if (item.waiting) waiting += 1;
+        else if (item.running) running += 1;
+        else done += 1;
+      }
+      const parts = [];
+      if (waiting > 0) parts.push(`待回答 ${waiting}`);
+      if (running > 0) parts.push(`运行中 ${running}`);
+      if (done > 0) parts.push(done > 1 ? `已完成 ${done}` : '已完成');
+      return { waiting, running, done, headText: parts.join(' · '), canDismissAll: done > 0 };
     }
 
     /** Scroll the sidebar to a session row, retrying while the list re-renders. */
@@ -823,14 +845,18 @@ window.__ModuleLoader__.load({
       const [hover, setHover] = useState(false);
       const accent = item.waiting
         ? 'var(--dsw-alias-state-warn-primary, #d9a520)'
-        : item.failed
-          ? 'var(--dsw-alias-state-error-primary, #d9534f)'
-          : 'var(--dsw-alias-state-success-primary, #3fae6a)';
-      const stateLabel = item.waiting ? '待回答' : item.failed ? '失败' : '完成';
+        : item.running
+          ? 'var(--dsw-alias-state-business-primary, #4a8cff)'
+          : item.failed
+            ? 'var(--dsw-alias-state-error-primary, #d9534f)'
+            : 'var(--dsw-alias-state-success-primary, #3fae6a)';
+      const stateLabel = item.waiting ? '待回答' : item.running ? '运行中' : item.failed ? '失败' : '完成';
+      const detail = item.waiting ? '等待你回答' : item.running ? '正在运行' : item.failed ? '执行失败' : '已完成';
+      const dismissible = !item.waiting && !item.running;
       return h('div', {
         role: 'button',
         tabIndex: 0,
-        title: `${item.title} — ${item.waiting ? '等待你回答' : item.failed ? '执行失败' : '已完成'}`,
+        title: `${item.title} — ${detail}`,
         onClick: () => onOpen(item.id),
         onKeyDown: (event) => {
           if (event.key === 'Enter' || event.key === ' ') {
@@ -857,8 +883,9 @@ window.__ModuleLoader__.load({
         h('span', {
           style: { flex: '0 0 auto', fontSize: 11, color: accent, opacity: 0.95 },
         }, stateLabel),
-        // A pending interaction clears by answering it, not by marking it read.
-        item.waiting ? null : h('button', {
+        // A pending interaction clears by answering it; a running entry clears
+        // when its turn ends. Neither can be marked read.
+        dismissible ? h('button', {
           type: 'button',
           'aria-label': '标记为已读',
           title: '标记为已读',
@@ -870,7 +897,85 @@ window.__ModuleLoader__.load({
             cursor: 'pointer', fontSize: 13, lineHeight: '16px',
             opacity: hover ? 1 : 0, transition: 'opacity 120ms ease',
           },
-        }, '×'),
+        }, '×') : null,
+      );
+    }
+
+    const RESTART_STYLE_ID = 'dsh-better-experience-restart-styles';
+    const RESTART_CSS = [
+      '.be-restart-dsh{display:inline-flex;align-items:center;gap:5px;height:28px;padding:0 9px;border-radius:8px;border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.25));background:transparent;color:var(--dsw-alias-label-secondary,#b7b7b7);font:inherit;font-size:12px;font-weight:500;line-height:1;white-space:nowrap;cursor:pointer;transition:background .15s,color .15s,border-color .15s;}',
+      '.be-restart-dsh:hover:not(:disabled){background:var(--dsw-alias-bg-layer-2,rgba(128,128,128,.14));color:var(--dsw-alias-label-primary,#eee);border-color:var(--dsw-alias-border-l3,rgba(128,128,128,.4));}',
+      '.be-restart-dsh:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#4d8dff);outline-offset:1px;}',
+      '.be-restart-dsh:disabled{cursor:wait;opacity:.72;}',
+      '.be-restart-dsh-icon{flex:0 0 auto;width:14px;height:14px;}',
+      '.be-restart-dsh[data-phase="sending"] .be-restart-dsh-icon,.be-restart-dsh[data-phase="restarting"] .be-restart-dsh-icon{animation:be-restart-spin .9s linear infinite;}',
+      '@keyframes be-restart-spin{to{transform:rotate(360deg);}}',
+      '.be-restart-note{margin-left:6px;font-size:11px;color:var(--dsw-alias-label-error,#ff7875);white-space:nowrap;}',
+    ].join('\n');
+
+    // Main conversation header: one click asks the detached helper to restart DSH.
+    function RestartDshButton() {
+      const [phase, setPhase] = useState('idle');
+      const [note, setNote] = useState('');
+      const mounted = React.useRef(true);
+      useEffect(() => () => { mounted.current = false; }, []);
+      useEffect(() => {
+        if (phase !== 'restarting') return undefined;
+        const timer = setTimeout(() => {
+          if (!mounted.current) return;
+          setNote('没有检测到重启，请再试一次');
+          setPhase('error');
+        }, 15000);
+        return () => clearTimeout(timer);
+      }, [phase]);
+
+      const restart = async () => {
+        if (phase === 'sending' || phase === 'restarting') return;
+        setPhase('sending');
+        setNote('');
+        let rejected = false;
+        try {
+          const response = await fetch('/api/better-experience/restart', {
+            method: 'POST', credentials: 'same-origin', cache: 'no-store',
+            headers: { 'content-type': 'application/json' }, body: '{}',
+          });
+          let data = null;
+          try { data = await response.json(); } catch { /* handled below */ }
+          if (!response.ok || !data || data.ok !== true || data.accepted !== true) {
+            rejected = true;
+            throw new Error(data && data.error && data.error.message ? data.error.message : '重启入口没有响应');
+          }
+          if (mounted.current) setPhase('restarting');
+        } catch (error) {
+          if (!mounted.current) return;
+          if (rejected) {
+            setNote(error && error.message ? error.message : '重启入口没有响应');
+            setPhase('error');
+          } else {
+            // The socket can close after the helper has already accepted the request.
+            setPhase('restarting');
+          }
+        }
+      };
+
+      const busy = phase === 'sending' || phase === 'restarting';
+      const label = phase === 'sending' ? '正在请求重启…'
+        : phase === 'restarting' ? '正在重启 DSH…'
+          : phase === 'error' ? '重启 DSH（重试）' : '重启 DSH';
+      return h(React.Fragment, null,
+        h('button', {
+          type: 'button', className: 'be-restart-dsh', 'data-phase': phase,
+          'aria-busy': busy ? 'true' : 'false', disabled: busy,
+          title: phase === 'error' && note ? note : '自动退出并重新启动 DeepSeek Harness',
+          onClick: restart,
+        },
+          h('svg', { className: 'be-restart-dsh-icon', viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+            h('path', { d: 'M13.5 6.3A5.7 5.7 0 1 0 13.4 10' }),
+            h('path', { d: 'M13.5 2.8v3.6h-3.6' }),
+          ),
+          h('span', null, label),
+        ),
+        phase === 'error' && note ? h('span', { className: 'be-restart-note', role: 'alert' }, note) : null,
       );
     }
 
@@ -893,14 +998,11 @@ window.__ModuleLoader__.load({
         revealRow(id);
       };
 
-      const waitingCount = items.filter(item => item.waiting).length;
-      const doneCount = items.length - waitingCount;
-      const dismissAll = () => { for (const item of items) if (!item.waiting) api.markRead(item.id); };
-      const headText = waitingCount > 0 && doneCount > 0
-        ? `待回答 ${waitingCount} · 已完成 ${doneCount}`
-        : waitingCount > 0
-          ? `待回答 ${waitingCount}`
-          : (doneCount > 1 ? `已完成 ${doneCount}` : '已完成');
+      const summary = traySummary(items);
+      const dismissAll = () => {
+        for (const item of items) if (!item.waiting && !item.running) api.markRead(item.id);
+      };
+      const headText = summary.headText;
 
       const children = [
         h('div', {
@@ -916,7 +1018,7 @@ window.__ModuleLoader__.load({
               fontSize: 11, color: 'var(--dsw-alias-label-tertiary, #8c8c8c)',
             },
           }, headText),
-          doneCount > 0 ? h('button', {
+          summary.canDismissAll ? h('button', {
             type: 'button',
             title: '全部标记为已读',
             onClick: dismissAll,
@@ -1793,6 +1895,7 @@ window.__ModuleLoader__.load({
     return {
       inject: ['slots', 'uiSession', 'uiSession.sessionStatus', 'sessions', 'uiWorkspace'],
       effort: effortKit,
+      tray: { attentionItems, traySummary, TrayItem, FinishedTray },
       apply(ctx) {
         api = {
           status: ctx.uiSession.sessionStatus,
@@ -1889,6 +1992,20 @@ window.__ModuleLoader__.load({
           id: 'better-experience-finished',
           order: 30,
         }, FinishedTray));
+
+        // One-click DSH restart, visible in every main conversation header.
+        const staleRestartStyle = document.getElementById(RESTART_STYLE_ID);
+        if (staleRestartStyle) staleRestartStyle.remove();
+        const restartStyle = document.createElement('style');
+        restartStyle.id = RESTART_STYLE_ID;
+        restartStyle.textContent = RESTART_CSS;
+        document.head.appendChild(restartStyle);
+        ctx.effect(() => () => restartStyle.remove());
+        ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
+          name: 'conversation.session.header.utilities',
+          id: 'better-experience-restart-dsh',
+          order: 20,
+        }, RestartDshButton));
 
         // Per-session prompt editor button at the right end of the composer.
         // Style is owned by this plugin instance and removed on unload.
