@@ -191,6 +191,14 @@ export function apply(ctx, config) {
 
   // Sessions the sidebar does not show as conversations (subagents, side chats).
   const hiddenSessions = new Set();
+  // Temporary side chats opened through BTW stay live only in its host map.
+  // sessionId -> source conversation id. They share the source's tray row and
+  // unread badge instead of creating an independent attention item.
+  const liveTempParents = new Map();
+  // Host status records survive plugin hot reloads. Only turn/end events
+  // observed by this apply() may contribute to the taskbar badge; otherwise
+  // old hidden or already-gone sessions inflate a badge the tray cannot show.
+  const observedTurnEnds = new Set();
 
   // Conversations with an answer of the user outstanding: an approval prompt
   // or an `ask_user_question` tool call (`pendingInteraction` on the client).
@@ -285,7 +293,16 @@ export function apply(ctx, config) {
     if (records && typeof records.forEach === 'function') {
       for (const [id, record] of records) {
         if (!record) continue;
-        if (record.manualUnread !== true && !(record.completedTurn > record.readTurn)) continue;
+        if (record.manualUnread !== true && !(record.completedTurn > record.readTurn)) {
+          observedTurnEnds.delete(id);
+          continue;
+        }
+        if (!observedTurnEnds.has(id)) continue;
+        const sideParent = liveTempParents.get(id);
+        if (sideParent !== undefined) {
+          ids.add(sideParent);
+          continue;
+        }
         if (hiddenSessions.has(id)) continue;
         const live = sessionsService()?.get?.(id);
         if (live !== undefined) {
@@ -355,12 +372,16 @@ export function apply(ctx, config) {
       hiddenSessions.add(session.id);
     }
     if (!event) return;
-    // Main conversations only: subagent and other delegated sessions stay silent.
-    if (!isMainConversation(header)) return;
+    // Main conversations and explicitly tracked BTW temp chats are audible.
+    // Ordinary subagents and other delegated sessions stay silent.
+    const mainConversation = isMainConversation(header);
+    const sideChat = liveTempParents.has(session?.id);
+    if (!mainConversation && !sideChat) return;
 
     if (event.type === 'turn/end') {
       // A finished turn settles whatever prompt was still open in it.
       dropWaiting(session?.id);
+      observedTurnEnds.add(session.id);
       // Ring for a normal finish and for a turn that died mid-way (execution error).
       const kind = event.data?.reason?.kind;
       if (kind === 'completed' || kind === 'error') ringOnce(kind, session?.id);
@@ -369,6 +390,9 @@ export function apply(ctx, config) {
       after.unref?.();
       return;
     }
+    // Approvals and questions belong to main conversations; a BTW child is
+    // delegated without approvals, and its running/done state is enough here.
+    if (!mainConversation) return;
 
     // An agent waiting for the user: an approval prompt, or ask_user_question
     // blocking the turn until the question is answered.
@@ -403,7 +427,20 @@ export function apply(ctx, config) {
   });
 
   // Side questions (/btw) and temporary chat, integrated from iluluyu-dsh-btw.
-  btw.apply(ctx, config);
+  btw.apply(ctx, config, {
+    onTempOpen(sessionId, parentId) {
+      if (typeof parentId === 'string') liveTempParents.set(sessionId, parentId);
+      else liveTempParents.delete(sessionId);
+    },
+    onTempClose(sessionId) {
+      liveTempParents.delete(sessionId);
+      observedTurnEnds.delete(sessionId);
+      try {
+        const after = setTimeout(syncTaskbar, 50);
+        after.unref?.();
+      } catch { /* host shutting down */ }
+    },
+  });
 
   // Per-session prompt editor, integrated from @local/dsh-session-prompt 1.2.1.
   applySessionPrompt(ctx, { isEnabled: () => featureEnabled('enableSessionPrompt') });

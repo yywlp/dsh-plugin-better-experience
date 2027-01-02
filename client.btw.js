@@ -1308,7 +1308,28 @@ window.__ModuleLoader__.load({
 		const controllers = new Map();
 		const tempRegistry = createStore({ activeId: null, revision: 0 });
 		let nextTempId = 0, unloading = false;
-		const changedTemp = () => tempRegistry.patch({ revision: tempRegistry.state.revision + 1 });
+		// Only an already-open temp has a DSH session id for the status service
+		// to report. Publish those links to the main tray, and retract them as
+		// soon as a chat starts closing or the plugin unloads.
+		const syncSideChats = () => {
+			try {
+				const bridge = globalThis.__dshBetterExperienceSideChats;
+				if (!bridge || typeof bridge.update !== "function") return;
+				const links = new Map();
+				if (!unloading) {
+					for (const controller of controllers.values()) {
+						const state = controller.store.state;
+						if (state.phase === "active" && typeof state.sessionId === "string" && state.sessionId
+							&& typeof state.originId === "string" && state.originId) links.set(state.sessionId, state.originId);
+					}
+				}
+				bridge.update(links);
+			} catch { /* notification UI must never affect the temp chat */ }
+		};
+		const changedTemp = () => {
+			tempRegistry.patch({ revision: tempRegistry.state.revision + 1 });
+			syncSideChats();
+		};
 		const currentTemp = () => controllers.get(tempRegistry.state.activeId);
 		const idleTemp = emptyTemp();
 		const temp = {
@@ -2179,6 +2200,7 @@ window.__ModuleLoader__.load({
 				stopNativeIntent(nativeIntent);
 				for (const owner of nativeCleanup.values()) { clearTimeout(owner.retryTimer); owner.retryTimer = null; if (!owner.closeTask) void closeNative(owner); }
 				tempRegistry.patch({ activeId: null });
+				syncSideChats();
 				cancelDockIntent();
 				clearHistory();
 				for (const fiber of fibers) {

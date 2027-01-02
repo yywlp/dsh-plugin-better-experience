@@ -241,3 +241,82 @@ test('FinishedTray with only running conversations shows no 全部已读', () =>
   assert.deepEqual(collect(tree, node => node.type === plugin.tray.TrayItem).map(node => node.props.item.id), ['runNew', 'runOld']);
   assert.deepEqual(marks, []);
 });
+
+test('side chats fold into their source conversation and stay silent without a live link', () => {
+  const { plugin } = loadPlugin(statuses, sessions);
+  const sideSessions = {
+    parent: { title: '主对话', updatedAt: 50 },
+    first: { title: '右侧顺便问', origin: 'subagent', updatedAt: 90 },
+    second: { title: '右侧第二问', origin: 'side', updatedAt: 70 },
+    ordinary: { title: '普通子代理', origin: 'subagent', updatedAt: 200 },
+  };
+  const sideStatuses = new Map([
+    ['parent', { running: false, pendingInteraction: null, completionUnread: true, completionFailed: false }],
+    ['first', { running: true, pendingInteraction: null, completionUnread: true, completionFailed: true }],
+    ['second', { running: false, pendingInteraction: null, completionUnread: true, completionFailed: true }],
+    ['ordinary', { running: false, pendingInteraction: null, completionUnread: true, completionFailed: true }],
+  ]);
+  const snapshot = { byId: sideSessions };
+  assert.deepEqual(plain(plugin.tray.attentionItems(sideStatuses, snapshot)), [
+    { id: 'parent', title: '主对话', waiting: false, running: false, failed: false, updatedAt: 50 },
+  ], 'ordinary delegated sessions remain excluded before the side-chat mapping exists');
+  assert.deepEqual(plain(plugin.tray.attentionItems(sideStatuses, snapshot, { first: 'parent', second: 'parent' })), [
+    { id: 'parent', title: '主对话', waiting: false, running: true, failed: false, updatedAt: 90 },
+  ], 'both side chats aggregate into one parent row; running outranks completed');
+  sideStatuses.set('first', { running: false, pendingInteraction: null, completionUnread: true, completionFailed: false });
+  assert.deepEqual(plain(plugin.tray.attentionItems(sideStatuses, snapshot, new Map([
+    ['first', 'parent'], ['second', 'parent'],
+  ]))), [
+    { id: 'parent', title: '主对话', waiting: false, running: false, failed: true, updatedAt: 90 },
+  ], 'completed side chats combine failed state under one newest entry');
+  sideStatuses.set('first', { running: false, pendingInteraction: null, completionUnread: false, completionFailed: false });
+  assert.deepEqual(plain(plugin.tray.attentionItems(sideStatuses, snapshot, new Map([['first', 'parent'], ['second', 'parent']]))), [
+    { id: 'parent', title: '主对话', waiting: false, running: false, failed: true, updatedAt: 70 },
+  ], 'a read side chat no longer contributes');
+});
+
+test('side-chat link bridge notifies only when its mapping changes and stops after unsubscribe', () => {
+  const { plugin } = loadPlugin(statuses, sessions);
+  const bridge = plugin.tray.sideChats;
+  let notifications = 0;
+  const stop = bridge.subscribe(() => { notifications += 1; });
+  bridge.update(new Map([['first', 'parent']]));
+  assert.equal(notifications, 1);
+  assert.deepEqual(plain([...bridge.getSnapshot()]), [['first', 'parent']]);
+  bridge.update(new Map([['first', 'parent']]));
+  assert.equal(notifications, 1, 'an unchanged mapping does not wake the tray');
+  bridge.update(new Map());
+  assert.equal(notifications, 2);
+  assert.equal(bridge.getSnapshot().size, 0);
+  stop();
+  bridge.update(new Map([['first', 'parent']]));
+  assert.equal(notifications, 2, 'unsubscribe stops notifications');
+  bridge.update(new Map());
+});
+
+test('FinishedTray renders a linked side chat once and actions mark its hidden child', () => {
+  const sideSessions = {
+    parent: { title: '主对话', updatedAt: 50 },
+    first: { title: '右侧顺便问', origin: 'subagent', updatedAt: 90 },
+  };
+  const sideStatuses = new Map([
+    ['parent', { running: false, pendingInteraction: null, completionUnread: true, completionFailed: false }],
+    ['first', { running: false, pendingInteraction: null, completionUnread: true, completionFailed: true }],
+  ]);
+  const { plugin, marks, opened } = loadPlugin(sideStatuses, sideSessions);
+  plugin.tray.sideChats.update(new Map([['first', 'parent']]));
+  let tree = plugin.tray.FinishedTray();
+  const rows = collect(tree, node => node.type === plugin.tray.TrayItem);
+  assert.equal(rows.length, 1);
+  assert.deepEqual(plain(rows[0].props.item), { id: 'parent', title: '主对话', waiting: false, running: false, failed: true, updatedAt: 90 });
+  rows[0].props.onOpen('parent');
+  assert.deepEqual(opened, ['parent']);
+  assert.deepEqual(marks, [['first', false]], 'opening acknowledges only the side child; the parent keeps its unread state');
+  marks.length = 0;
+  tree = plugin.tray.FinishedTray();
+  const readAll = collect(tree, node => node.type === 'button' && textOf(node) === '全部已读');
+  assert.equal(readAll.length, 1);
+  readAll[0].props.onClick();
+  assert.deepEqual(marks, [['parent', false], ['first', false]], '全部已读 clears both the visible parent and its folded child');
+  plugin.tray.sideChats.update(new Map());
+});

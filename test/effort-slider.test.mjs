@@ -1285,5 +1285,5 @@ test('settings card exposes reasoning-effort slider as the seventh live switch',
   const defaults = new Config({});
   assert.equal(defaults.enableEffortSlider.get(), true);
   assert.equal(read('client.btw.js').includes('enableSessionPrompt: true, enableEffortSlider: true'), true);
-  assert.equal(JSON.parse(read('package.json')).version, '3.4.1');
+  assert.equal(JSON.parse(read('package.json')).version, '3.5.1');
 });

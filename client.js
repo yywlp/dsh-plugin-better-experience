@@ -21,6 +21,37 @@ window.__ModuleLoader__.load({
     /** Set by apply(); the component only reads it while mounted. */
     let api = null;
 
+    // The BTW chunk publishes active temp chats here. FinishedTray folds each
+    // one into its source conversation, so a side chat doesn't create a row.
+    const sideChats = (() => {
+      try {
+        const existing = globalThis.__dshBetterExperienceSideChats;
+        if (existing && typeof existing.getSnapshot === 'function' && typeof existing.subscribe === 'function'
+          && typeof existing.update === 'function') return existing;
+      } catch { /* frozen global */ }
+      let snapshot = new Map();
+      const listeners = new Set();
+      const bridge = {
+        getSnapshot: () => snapshot,
+        subscribe(listener) {
+          listeners.add(listener);
+          return () => { listeners.delete(listener); };
+        },
+        update(entries) {
+          const next = new Map(entries);
+          const same = next.size === snapshot.size
+            && [...next].every(([child, parent]) => snapshot.get(child) === parent);
+          if (same) return;
+          snapshot = next;
+          for (const listener of [...listeners]) {
+            try { listener(); } catch { /* one mounted tray never blocks another */ }
+          }
+        },
+      };
+      try { globalThis.__dshBetterExperienceSideChats = bridge; } catch { /* optional sharing */ }
+      return bridge;
+    })();
+
     /** Subscribe to a HostObservable-shaped service (getSnapshot / subscribe). */
     function useSnapshot(observable) {
       const [snapshot, setSnapshot] = useState(() => observable.getSnapshot());
@@ -767,28 +798,54 @@ window.__ModuleLoader__.load({
      * unread. Waiting come first, then running, then finished; newest first
      * within each group.
     */
-    function attentionItems(statuses, sessions) {
+    function attentionItems(statuses, sessions, sideParents = null) {
       const rows = sessions && sessions.byId ? sessions.byId : {};
-      const out = [];
-      if (!statuses) return out;
+      const merged = new Map();
+      if (!statuses) return [];
+      const parentOf = (id) => {
+        if (!sideParents) return undefined;
+        if (typeof sideParents.get === 'function') return sideParents.get(id);
+        return Object.prototype.hasOwnProperty.call(sideParents, id) ? sideParents[id] : undefined;
+      };
       for (const [id, status] of statuses) {
         if (!status) continue;
         const waiting = status.pendingInteraction !== undefined && status.pendingInteraction !== null;
         const running = !waiting && status.running === true;
         if (!waiting && !running && !status.completionUnread) continue;
         const row = rows[id];
-        if (!row) continue;
-        // Subagent and side sessions never appear in the sidebar workspace list.
-        if (row.origin === 'subagent' || row.origin === 'side') continue;
-        out.push({
-          id,
-          title: row.displayTitle || row.title || id,
+        const parentId = parentOf(id);
+        const isSideChat = typeof parentId === 'string' && parentId.length > 0;
+        if (!isSideChat && (!row || row.origin === 'subagent' || row.origin === 'side')) continue;
+        const targetId = isSideChat ? parentId : id;
+        const target = isSideChat ? rows[targetId] : row;
+        if (!target) continue;
+        const item = {
+          id: targetId,
+          title: target.displayTitle || target.title || targetId,
           waiting,
           running,
           failed: !waiting && !running && status.completionFailed === true,
-          updatedAt: typeof row.updatedAt === 'number' ? row.updatedAt : 0,
-        });
+          updatedAt: typeof row?.updatedAt === 'number' ? row.updatedAt : (typeof target.updatedAt === 'number' ? target.updatedAt : 0),
+        };
+        const prior = merged.get(targetId);
+        if (!prior) {
+          merged.set(targetId, item);
+          continue;
+        }
+        const rank = (entry) => (entry.waiting ? 0 : entry.running ? 1 : 2);
+        const newer = item.updatedAt > prior.updatedAt ? item : prior;
+        const older = newer === item ? prior : item;
+        // A running side chat outranks its source's earlier unread completion,
+        // but keeps that source as the single row and the newest timestamp.
+        const chosen = rank(older) < rank(newer) ? older : newer;
+        const combined = {
+          ...chosen,
+          failed: rank(older) === rank(newer) ? (older.failed || newer.failed) : chosen.failed,
+          updatedAt: Math.max(prior.updatedAt, item.updatedAt),
+        };
+        merged.set(targetId, combined);
       }
+      const out = [...merged.values()];
       const rank = (item) => (item.waiting ? 0 : item.running ? 1 : 2);
       out.sort((left, right) => (rank(left) - rank(right)) || (right.updatedAt - left.updatedAt));
       return out;
@@ -983,17 +1040,19 @@ window.__ModuleLoader__.load({
       const features = useFeatureState();
       const statuses = useSnapshot(api.status);
       const sessions = useSnapshot(api.sessions);
+      const sideParents = useSnapshot(sideChats);
 
       const trayEnabled = features.enableTray;
       const items = useMemo(
-        () => (trayEnabled ? attentionItems(statuses, sessions) : []),
-        [trayEnabled, statuses, sessions],
+        () => (trayEnabled ? attentionItems(statuses, sessions, sideParents) : []),
+        [trayEnabled, statuses, sessions, sideParents],
       );
 
       const host = useTrayHost(trayEnabled && items.length > 0);
       if (!trayEnabled || items.length === 0 || host === null) return null;
 
       const open = (id) => {
+        api.markSideRead(id);
         api.openSession(id);
         revealRow(id);
       };
@@ -1895,7 +1954,7 @@ window.__ModuleLoader__.load({
     return {
       inject: ['slots', 'uiSession', 'uiSession.sessionStatus', 'sessions', 'uiWorkspace'],
       effort: effortKit,
-      tray: { attentionItems, traySummary, TrayItem, FinishedTray },
+      tray: { attentionItems, traySummary, TrayItem, FinishedTray, sideChats },
       apply(ctx) {
         api = {
           status: ctx.uiSession.sessionStatus,
@@ -1905,10 +1964,27 @@ window.__ModuleLoader__.load({
             try {
               const ready = ctx.uiSession.sessionStatus.readingReady;
               if (ready && typeof ready.getSnapshot === 'function' && ready.getSnapshot() === false) return;
-              const result = ctx.uiSession.sessionStatus.mark(id, false);
-              if (result && typeof result.catch === 'function') result.catch(() => {});
+              const ids = [id];
+              for (const [child, parent] of sideChats.getSnapshot()) if (parent === id) ids.push(child);
+              for (const target of ids) {
+                const result = ctx.uiSession.sessionStatus.mark(target, false);
+                if (result && typeof result.catch === 'function') result.catch(() => {});
+              }
             } catch {
               // Reading marks are best effort; the row also clears when the view opens it.
+            }
+          },
+          markSideRead: (parent) => {
+            try {
+              const ready = ctx.uiSession.sessionStatus.readingReady;
+              if (ready && typeof ready.getSnapshot === 'function' && ready.getSnapshot() === false) return;
+              for (const [child, linkedParent] of sideChats.getSnapshot()) {
+                if (linkedParent !== parent) continue;
+                const result = ctx.uiSession.sessionStatus.mark(child, false);
+                if (result && typeof result.catch === 'function') result.catch(() => {});
+              }
+            } catch {
+              // Reading marks are best effort; the side chat also clears when focused.
             }
           },
         };

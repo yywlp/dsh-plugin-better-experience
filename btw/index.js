@@ -851,7 +851,7 @@ function trackOutput(childCtx, child, output, sessionId) {
  * @param ctx - host plugin context carrying llm/agentDefaultModel/agents/
  *   connection/webServer.
  */
-export function apply(ctx, config = {}) {
+export function apply(ctx, config = {}, hooks = {}) {
 	if (typeof ctx.plugin === "function") {
 		// Publish the route only after the gate backend has registered. If its
 		// capability check or initialization fails, ordinary host sessions keep using
@@ -862,7 +862,7 @@ export function apply(ctx, config = {}) {
 			catch (error) { routeError = String(error?.message ?? error).replace(/^原生临时聊天不可用:\s*/, ""); return; }
 			routeError = installNativeRoute(child);
 		} });
-		ctx.inject(HOST_INJECT, host => applyHost(host, config, () => routeError));
+		ctx.inject(HOST_INJECT, host => applyHost(host, config, () => routeError, hooks));
 		return;
 	}
 	// Small embedding/test contexts without a Cordis plugin facility retain
@@ -948,7 +948,7 @@ export function installNativeRoute(ctx) {
 	return undefined;
 }
 
-function applyHost(ctx, config = {}, routeError) {
+function applyHost(ctx, config = {}, routeError, hooks = {}) {
 	// Volatile schemastery values are live references in a real Cordis host.
 	const setting = (key, fallback) => {
 		const value = config[key];
@@ -1554,6 +1554,7 @@ function applyHost(ctx, config = {}, routeError) {
 	function burnTemp(sessionId, entry) {
 		if (entry.closePromise) return entry.closePromise;
 		entry.state = "closing"; // fence send synchronously, before the first await
+		try { hooks.onTempClose?.(sessionId); } catch { /* notification bookkeeping is best effort */ }
 		entry.output.active = false;
 		entry.output.liveReasoning = null;
 		entry.ac?.abort();
@@ -1652,8 +1653,10 @@ function applyHost(ctx, config = {}, routeError) {
 			}
 			throw new Error(`开启临时聊天失败（已清理）: ${error.message}`);
 		}
-		temps.set(id, { handle, agent: handle.agent, cwd, record, storage, selection: selected,
+		const sideParent = typeof parentId === "string" && parentId.trim() && parentId.isWellFormed() && !parentId.includes("\u0000") ? parentId : null;
+		temps.set(id, { handle, agent: handle.agent, cwd, record, storage, selection: selected, sideParent,
 			state: "open", busy: false, output, mode, snapshot, contextWindow, eventSource: eventSource ? parentId : null, reader });
+		try { hooks.onTempOpen?.(id, sideParent); } catch { /* notification bookkeeping is best effort */ }
 		return ok({ sessionId: id, cwd: cwd ?? null });
 	}
 

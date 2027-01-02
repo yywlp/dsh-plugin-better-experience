@@ -92,7 +92,7 @@ function createSidebar(sourceId = SOURCE) {
 // Load the real client modules. Only native presentation and the view renderer are
 // replaced: slash registration, loading siblings, controller RPC and tab lifecycle
 // all run in the production code under test.
-function createHarness() {
+function createHarness(bridge = null) {
   const specs = {};
   let slots = [], viewsOptions, cleanup = null;
   const right = createSidebar();
@@ -132,6 +132,7 @@ function createHarness() {
     window, document, console, setTimeout, clearTimeout, setInterval, clearInterval, TextEncoder, TextDecoder, AbortController, Promise,
     Object, Array, Map, Set, WeakMap, JSON, Date, Math, String, Boolean, Number, RegExp, URL, URLSearchParams, Error,
   };
+  if (bridge) sandbox.__dshBetterExperienceSideChats = bridge;
   vm.createContext(sandbox);
   vm.runInContext(btwSource, sandbox, { filename: 'client.btw.js' });
   vm.runInContext(controllersSource, sandbox, { filename: 'client.controllers.js' });
@@ -305,6 +306,33 @@ test('a sibling Session reusing the same tab id does not hide the page just open
   assert.equal(first.store.state.insertionError, '');
   assert.deepEqual({ ...first.sidebarTab }, { right: h.right, sourceId: SOURCE, tabId: 'tab-1' });
   assert.deepEqual(h.right.btwIds(), ['tab-1', 'tab-1']);
+});
+
+
+test('client publishes only live side chats to the tray and retracts them on close and unload', async t => {
+  let links = new Map(), updates = 0;
+  const bridge = {
+    update(next) { links = new Map(next); updates += 1; },
+  };
+  const h = createHarness(bridge);
+  t.after(() => h.dispose());
+  const first = await started(h, '第一页通知');
+  assert.equal(first.store.state.phase, 'active');
+  assert.deepEqual([...links], [['child-1', SOURCE]]);
+  assert.ok(updates > 0);
+  const second = await started(h, '第二页通知');
+  assert.deepEqual([...links], [['child-1', SOURCE], ['child-2', SOURCE]]);
+  h.views.minimizeTemp(second);
+  assert.deepEqual([...links], [['child-1', SOURCE], ['child-2', SOURCE]], 'minimizing keeps the live child linked');
+  await second.closeTemp({ background: true });
+  await until(() => links.size === 1, 'closing retracts only its own child');
+  assert.deepEqual([...links], [['child-1', SOURCE]]);
+  await first.closeTemp();
+  await until(() => links.size === 0, 'closing the last chat empties the mapping');
+  await started(h, '卸载前通知');
+  assert.deepEqual([...links], [['child-3', SOURCE]]);
+  await h.dispose();
+  assert.equal(links.size, 0, 'plugin teardown retracts all notification links');
 });
 
 function bodyFor(h, tabId) {
